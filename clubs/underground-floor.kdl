@@ -1,0 +1,48 @@
+// mako's Underground Electronic Club Floor Blueprint
+// オーナーが自由に Entity（3D モデル・Metal シェーダ・ライト・カメラ）を追加・編集してハコを育てられる
+
+club "mako-underground" owner="mako" {
+    ambient color="#050711" fog-density=0.02
+
+    camera "wide" pos="0.0, 5.2, 11.5" target="0.0, 1.4, -2.5" fov=55.0 orbit-speed=0.08
+    camera "orbit" pos="0.0, 3.8, 9.0" target="0.0, 1.5, -2.5" fov=50.0 orbit-speed=0.45
+    camera "drop-closeup" pos="0.0, 2.1, 4.8" target="0.0, 1.6, -2.8" fov=40.0 orbit-speed=0.18
+
+    entity "floor-grid" {
+        model primitive="box" size="18.0, 0.12, 18.0"
+        transform pos="0.0, -0.06, 0.0"
+        shader kind="cyber-grid" metal="shaders/floor_grid.metal" base-color="#0d1b2a"
+        bind slot="floor"
+    }
+
+    entity "dj-monolith" {
+        model asset="assets/dj_monolith.obj" primitive="box" size="2.8, 2.2, 1.2"
+        transform pos="0.0, 1.2, -3.0" rot="0.0, 0.0, 0.0" scale="1.0, 1.0, 1.0"
+        shader kind="holo-core" metal="shaders/holo_core.metal" base-color="#00d4ff"
+        light kind="omni" intensity=2.5
+        bind slot="stage"
+    }
+
+    entity "halo-ring" {
+        model primitive="torus" size="2.4, 0.18, 2.4"
+        transform pos="0.0, 3.4, -3.0" rot="15.0, 0.0, 0.0" scale="1.0, 1.0, 1.0"
+        shader kind="emissive" metal="shaders/holo_core.metal" base-color="#3a86ff"
+        bind slot="stage"
+    }
+
+    entity "laser-left" {
+        model primitive="cylinder" size="0.12, 6.5, 0.12"
+        transform pos="-3.8, 3.0, -2.8" rot="0.0, 0.0, -18.0" scale="1.0, 1.0, 1.0"
+        shader kind="laser-beam" base-color="#00f5d4"
+        light kind="spot" intensity=2.0
+        bind slot="laser"
+    }
+
+    entity "laser-right" {
+        model primitive="cylinder" size="0.12, 6.5, 0.12"
+        transform pos="3.8, 3.0, -2.8" rot="0.0, 0.0, 18.0" scale="1.0, 1.0, 1.0"
+        shader kind="laser-beam" base-color="#00f5d4"
+        light kind="spot" intensity=2.0
+        bind slot="laser"
+    }
+}

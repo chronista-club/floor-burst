@@ -1,6 +1,10 @@
 # Rust
-/target/
-**/target/
+/target
+*.mp4
+/
+**/target
+*.mp4
+/
 
 # Xcode / Swift
 *.xcodeproj/

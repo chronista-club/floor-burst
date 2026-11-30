@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 club-unison = "2.4"
+club-kdl = "0.17"
 bytes = "1"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }

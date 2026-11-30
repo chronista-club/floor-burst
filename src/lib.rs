@@ -5,6 +5,7 @@
 //! アクション: `mem_1ChYqoEqzifLSKCqyQU1UG`
 
 pub mod audio;
+pub mod club;
 pub mod macos_audio;
 pub mod queue;
 pub mod renderer;
