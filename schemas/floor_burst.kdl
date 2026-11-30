@@ -27,8 +27,7 @@ protocol "floor-burst" version="0.1.0" {
             field "at_time_us" type="int" required=#true
             field "value" type="json" required=#true
             returns "FeedStateReply" {
-                field "rev" type="int"
-                field "at_beats" type="int"
+                field "entry" type="json"
             }
         }
     }
@@ -41,13 +40,10 @@ protocol "floor-burst" version="0.1.0" {
     }
 
     channel "burst.state.feed" from="server" lifetime="persistent" {
-        // Server -> Viewer: Reliable timed state update
+        // Server -> Viewer: Reliable timed state update (TimedSlotUpdate)
         event "StateUpdate" {
             field "slot" type="string" required=#true
-            field "rev" type="int" required=#true
-            field "at_time_us" type="int" required=#true
-            field "at_beats" type="int" required=#true
-            field "value" type="json" required=#true
+            field "entry" type="json" required=#true
         }
     }
 

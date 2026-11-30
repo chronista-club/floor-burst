@@ -39,10 +39,7 @@ async fn e2e_feeder_server_viewer_synchronizes_24_48_audio_and_timed_field_state
         .expect("viewer should join");
     assert_eq!(viewer.timeline(), initial_timeline);
     assert_eq!(
-        viewer
-            .current_state()
-            .get("light")
-            .map(|v| v.value.clone()),
+        viewer.current_state().get("light").map(|v| v.value.clone()),
         Some(json!("intro-blue"))
     );
 
@@ -120,7 +117,7 @@ async fn e2e_feeder_server_viewer_synchronizes_24_48_audio_and_timed_field_state
         state_2.get("light").unwrap().value,
         json!("drop-gold-burst")
     );
-    assert!(state_2.get("light").unwrap().at_beats.0 > 0 * MICROBEATS_PER_BEAT);
+    assert!(state_2.get("light").unwrap().at_beats.0 > MICROBEATS_PER_BEAT / 100);
 
     feeder.close().await;
     viewer.close().await;
@@ -153,7 +150,7 @@ async fn e2e_quic_to_real_macos_coreaudio_hardware_callback_synchronizes_state()
         .await
         .expect("initial state");
 
-    let viewer = BurstViewer::join(addr, 20_000)
+    let mut viewer = BurstViewer::join(addr, 20_000)
         .await
         .expect("viewer should join");
 
@@ -219,4 +216,3 @@ async fn e2e_quic_to_real_macos_coreaudio_hardware_callback_synchronizes_state()
     viewer.close().await;
     server.shutdown().await;
 }
-

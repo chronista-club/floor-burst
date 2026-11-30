@@ -1,32 +1,95 @@
 //! 4 atomic インデックスによる Lock-Free Multi-Slot Retaining Queue。
 //! Ableton `link_audio::Queue` 方式:
 //! - Writer は `push_chunk` で空いているスロットに書き込み、`writer_begin` を進める。
-//! - Reader（CoreAudio スレッド）は `retain_slot` で複数の到着済みチャンクを保持窓に取り込み、
-//!   チャンク境界を跨いで直接サンプルを参照し、消費した先頭チャンクから `release_slot` で解放する。
+//!   古い `AudioChunk` (`Bytes`) の破棄は必ず Writer スレッド側のスロット再利用時に行い、
+//!   CoreAudio リアルタイムスレッド側の `release_slot` では `reader_end` インデックスを進めるだけで
+//!   ヒープ解放 (`free` / `dealloc`) を一切発生させない。
+//! - Reader（CoreAudio スレッド）は `&mut RetainingQueue` を通じて排他的に `retain_slot` / `release_slot` を行い、
+//!   借用チェッカによって複数 Reader の競合や `retained_chunk(&self)` 参照保持中の `release_slot(&mut self)` を
+//!   コンパイル時に防止する。
 //!
 //! 不変条件:
 //! `reader_end <= reader_begin <= writer_begin <= writer_end == reader_end + capacity`
 //! Memory: `mem_1ChYqoEqzifLSKCqyQU1UG`
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::audio::AudioChunk;
 
-pub struct RetainingQueue {
+struct QueueCore {
     capacity: usize,
     slots: Box<[UnsafeCell<Option<AudioChunk>>]>,
     writer_begin: AtomicUsize,
     writer_end: AtomicUsize,
     reader_begin: AtomicUsize,
     reader_end: AtomicUsize,
+    writer_active: AtomicBool,
 }
 
-// SAFETY: RetainingQueue is a bounded SPSC queue where Writer only touches slots in
-// `[writer_begin, writer_end)` and Reader only touches slots in `[reader_end, reader_begin)`.
-// The 4 atomic indices with Acquire/Release ordering guarantee disjoint slot access.
-unsafe impl Sync for RetainingQueue {}
-unsafe impl Send for RetainingQueue {}
+// SAFETY: `QueueCore` enforces single-writer access via `writer_active` atomic guard
+// and single-reader access via `&mut RetainingQueue` (which is `!Clone`).
+// Writer only accesses `[writer_begin, writer_end)` and Reader only accesses `[reader_end, reader_begin)`.
+unsafe impl Sync for QueueCore {}
+unsafe impl Send for QueueCore {}
+
+impl QueueCore {
+    fn try_push(&self, chunk: AudioChunk) -> Result<(), AudioChunk> {
+        if self
+            .writer_active
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return Err(chunk);
+        }
+
+        let wb = self.writer_begin.load(Ordering::Relaxed);
+        let mut we = self.writer_end.load(Ordering::Relaxed);
+        if wb >= we {
+            let re = self.reader_end.load(Ordering::Acquire);
+            we = re + self.capacity;
+            self.writer_end.store(we, Ordering::Relaxed);
+            if wb >= we {
+                self.writer_active.store(false, Ordering::Release);
+                return Err(chunk);
+            }
+        }
+
+        let slot_idx = wb % self.capacity;
+        // SAFETY: `wb < we == reader_end + capacity` and `wb >= reader_begin >= reader_end`,
+        // so `slot_idx` is outside `[reader_end, reader_begin)`.
+        // Dropping the previous `Option<AudioChunk>` here happens on the Writer thread,
+        // keeping the CoreAudio Reader thread 100% free of heap deallocation!
+        let old = unsafe { (*self.slots[slot_idx].get()).replace(chunk) };
+        drop(old);
+
+        self.writer_begin.store(wb + 1, Ordering::Release);
+        self.writer_active.store(false, Ordering::Release);
+        Ok(())
+    }
+}
+
+/// 非同期受信スレッド（Writer）側ハンドル。
+#[derive(Clone)]
+pub struct QueueWriter {
+    core: Arc<QueueCore>,
+}
+
+impl QueueWriter {
+    pub fn try_push_chunk(&self, chunk: AudioChunk) -> Result<(), AudioChunk> {
+        self.core.try_push(chunk)
+    }
+
+    pub fn push_chunk(&self, chunk: AudioChunk) -> bool {
+        self.core.try_push(chunk).is_ok()
+    }
+}
+
+/// CoreAudio リアルタイムスレッド（Reader）が排他所有する RetainingQueue。
+pub struct RetainingQueue {
+    core: Arc<QueueCore>,
+}
 
 impl RetainingQueue {
     pub fn new(capacity: usize) -> Self {
@@ -36,87 +99,79 @@ impl RetainingQueue {
             slots.push(UnsafeCell::new(None));
         }
         Self {
-            capacity,
-            slots: slots.into_boxed_slice(),
-            writer_begin: AtomicUsize::new(0),
-            writer_end: AtomicUsize::new(capacity),
-            reader_begin: AtomicUsize::new(0),
-            reader_end: AtomicUsize::new(0),
+            core: Arc::new(QueueCore {
+                capacity,
+                slots: slots.into_boxed_slice(),
+                writer_begin: AtomicUsize::new(0),
+                writer_end: AtomicUsize::new(capacity),
+                reader_begin: AtomicUsize::new(0),
+                reader_end: AtomicUsize::new(0),
+                writer_active: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// Writer 側のハンドルを取り出す。
+    pub fn writer(&self) -> QueueWriter {
+        QueueWriter {
+            core: self.core.clone(),
         }
     }
 
     pub fn capacity(&self) -> usize {
-        self.capacity
+        self.core.capacity
     }
 
-    /// Writer: Push a new `AudioChunk` into the next writable slot if available.
+    /// Writer: 空いているスロットに `AudioChunk` を書き込む。
     pub fn push_chunk(&self, chunk: AudioChunk) -> bool {
-        let wb = self.writer_begin.load(Ordering::Relaxed);
-        let re = self.reader_end.load(Ordering::Acquire);
-        let we = re + self.capacity;
-        self.writer_end.store(we, Ordering::Relaxed);
-
-        if wb >= we {
-            return false;
-        }
-
-        let slot_idx = wb % self.capacity;
-        // SAFETY: `wb < we == reader_end + capacity` and `wb >= reader_begin >= reader_end`,
-        // so `slot_idx` is not currently retained by Reader.
-        unsafe {
-            *self.slots[slot_idx].get() = Some(chunk);
-        }
-        self.writer_begin.store(wb + 1, Ordering::Release);
-        true
+        self.core.try_push(chunk).is_ok()
     }
 
-    /// Reader: Retain the next available written slot into the reader's retained window.
-    pub fn retain_slot(&self) -> bool {
-        let rb = self.reader_begin.load(Ordering::Relaxed);
-        let wb = self.writer_begin.load(Ordering::Acquire);
+    /// Reader: 到着済みの次スロットを保持窓 `[reader_end, reader_begin)` に取り込む。
+    pub fn retain_slot(&mut self) -> bool {
+        let rb = self.core.reader_begin.load(Ordering::Relaxed);
+        let wb = self.core.writer_begin.load(Ordering::Acquire);
         if rb >= wb {
             return false;
         }
-        self.reader_begin.store(rb + 1, Ordering::Release);
+        self.core.reader_begin.store(rb + 1, Ordering::Relaxed);
         true
     }
 
-    /// Reader: Release the oldest retained slot at `reader_end`, returning it to Writer.
-    pub fn release_slot(&self) -> bool {
-        let re = self.reader_end.load(Ordering::Relaxed);
-        let rb = self.reader_begin.load(Ordering::Relaxed);
+    /// Reader: 保持窓の先頭スロット `reader_end` を解放し、Writer が再利用できるようにする。
+    /// CoreAudio リアルタイムスレッド上で `free` を呼ばないよう、ここでは atomic インデックスのみを進める。
+    pub fn release_slot(&mut self) -> bool {
+        let re = self.core.reader_end.load(Ordering::Relaxed);
+        let rb = self.core.reader_begin.load(Ordering::Relaxed);
         if re >= rb {
             return false;
         }
-        let slot_idx = re % self.capacity;
-        // SAFETY: `re < rb`, so this slot is owned by Reader's retained window until `reader_end` advances.
-        unsafe {
-            *self.slots[slot_idx].get() = None;
-        }
-        self.reader_end.store(re + 1, Ordering::Release);
+        self.core.reader_end.store(re + 1, Ordering::Release);
         true
     }
 
-    /// Reader: Number of slots currently retained in `[reader_end, reader_begin)`.
+    /// Reader: 現在保持窓 `[reader_end, reader_begin)` にあるチャンク数。
     pub fn retained_count(&self) -> usize {
-        let re = self.reader_end.load(Ordering::Relaxed);
-        let rb = self.reader_begin.load(Ordering::Relaxed);
+        let re = self.core.reader_end.load(Ordering::Relaxed);
+        let rb = self.core.reader_begin.load(Ordering::Relaxed);
         rb.saturating_sub(re)
     }
 
-    /// Reader: Access the `idx`-th retained chunk (`0 <= idx < retained_count()`) without copying.
+    /// Reader: 保持窓内の `idx` 番目のチャンクをゼロコピー参照する。
+    /// `release_slot(&mut self)` が `&mut self` を要求するため、参照生存中の解放はコンパイル時に禁止される。
     pub fn retained_chunk(&self, idx: usize) -> Option<&AudioChunk> {
-        let re = self.reader_end.load(Ordering::Relaxed);
-        let rb = self.reader_begin.load(Ordering::Relaxed);
+        let re = self.core.reader_end.load(Ordering::Relaxed);
+        let rb = self.core.reader_begin.load(Ordering::Relaxed);
         if re + idx >= rb {
             return None;
         }
-        let slot_idx = (re + idx) % self.capacity;
-        // SAFETY: `re + idx` is within `[reader_end, reader_begin)`, exclusively retained by Reader.
-        unsafe { (*self.slots[slot_idx].get()).as_ref() }
+        let slot_idx = (re + idx) % self.core.capacity;
+        // SAFETY: `re + idx` is within `[reader_end, reader_begin)`, exclusively owned by `&self` (Reader),
+        // and cannot be released while `&self` is borrowed because `release_slot` requires `&mut self`.
+        unsafe { (*self.core.slots[slot_idx].get()).as_ref() }
     }
 
-    /// Reader: Total audio frames across all currently retained chunks.
+    /// Reader: 保持窓内の全チャンクの合計サンプルフレーム数。
     pub fn total_retained_frames(&self) -> usize {
         let count = self.retained_count();
         let mut total = 0;
@@ -128,7 +183,7 @@ impl RetainingQueue {
         total
     }
 
-    /// Reader: Zero-copy sample read across retained chunk boundaries.
+    /// Reader: 保持窓内の複数チャンク境界を跨いで `global_frame_idx` のサンプルをゼロコピー参照する。
     pub fn sample_at_retained_frame(&self, global_frame_idx: usize, channel: usize) -> Option<f32> {
         let count = self.retained_count();
         let mut offset = 0;
@@ -167,7 +222,7 @@ mod tests {
 
     #[test]
     fn retaining_queue_retains_multiple_slots_and_reads_across_chunk_boundaries() {
-        let q = RetainingQueue::new(4);
+        let mut q = RetainingQueue::new(4);
 
         // 2 chunks of 2 stereo frames each (4 samples per chunk)
         let c0 = make_chunk(0, 0, &[100_000, -100_000, 200_000, -200_000]);
@@ -198,7 +253,7 @@ mod tests {
 
     #[test]
     fn retaining_queue_respects_capacity_until_released() {
-        let q = RetainingQueue::new(2);
+        let mut q = RetainingQueue::new(2);
         assert!(q.push_chunk(make_chunk(0, 0, &[1, 1])));
         assert!(q.push_chunk(make_chunk(1, 20, &[2, 2])));
         // Queue is full (capacity = 2)

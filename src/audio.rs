@@ -45,6 +45,8 @@ pub enum AudioError {
     HeaderTooShort(usize),
     #[error("unknown codec tag: {0}")]
     UnknownCodec(u8),
+    #[error("invalid audio format: sample_rate={sample_rate}, channels={channels}")]
+    InvalidFormat { sample_rate: u32, channels: u8 },
     #[error("payload length mismatch: expected {expected}, got {actual}")]
     PayloadLengthMismatch { expected: usize, actual: usize },
 }
@@ -89,13 +91,19 @@ impl AudioChunk {
         channels: u8,
         interleaved_s24: &[i32],
     ) -> Self {
+        assert!(sample_rate > 0, "sample_rate must be > 0");
         assert!(channels > 0, "channels must be > 0");
         assert_eq!(
             interleaved_s24.len() % (channels as usize),
             0,
             "interleaved samples must be a multiple of channels"
         );
-        let num_frames = (interleaved_s24.len() / (channels as usize)) as u16;
+        let frames_usize = interleaved_s24.len() / (channels as usize);
+        assert!(
+            frames_usize <= (u16::MAX as usize),
+            "num_frames exceeds u16::MAX"
+        );
+        let num_frames = frames_usize as u16;
         let mut buf = BytesMut::with_capacity(interleaved_s24.len() * 3);
         for &sample in interleaved_s24 {
             buf.put_slice(&pack_s24le(sample));
@@ -189,6 +197,13 @@ impl AudioChunk {
         let channels = data[30];
         let codec = AudioCodec::from_tag(data[31])?;
 
+        if sample_rate == 0 || channels == 0 {
+            return Err(AudioError::InvalidFormat {
+                sample_rate,
+                channels,
+            });
+        }
+
         let expected_payload =
             (num_frames as usize) * (channels as usize) * codec.bytes_per_sample();
         let actual_payload = data.len() - AUDIO_CHUNK_HEADER_LEN;
@@ -219,12 +234,7 @@ mod tests {
     #[test]
     fn s24le_pack_and_unpack_preserves_signed_24bit_extremes() {
         let cases = [
-            0_i32,
-            1,
-            -1,
-            123_456,
-            -654_321,
-            8_388_607,  // +2^23 - 1 (max 24-bit signed)
+            0_i32, 1, -1, 123_456, -654_321, 8_388_607,  // +2^23 - 1 (max 24-bit signed)
             -8_388_608, // -2^23 (min 24-bit signed)
         ];
         for sample in cases {
@@ -265,5 +275,29 @@ mod tests {
         let wire = chunk.encode_bytes();
         let decoded = AudioChunk::decode_bytes(&wire).expect("decode should succeed");
         assert_eq!(decoded, chunk);
+    }
+
+    #[test]
+    fn decode_bytes_rejects_zero_sample_rate_or_zero_channels() {
+        let mut bad = vec![0_u8; AUDIO_CHUNK_HEADER_LEN];
+        bad[30] = 2; // channels = 2, sample_rate = 0
+        bad[31] = AudioCodec::PcmS24Le as u8;
+        assert_eq!(
+            AudioChunk::decode_bytes(&bad),
+            Err(AudioError::InvalidFormat {
+                sample_rate: 0,
+                channels: 2
+            })
+        );
+
+        bad[26..30].copy_from_slice(&48_000_u32.to_le_bytes());
+        bad[30] = 0; // channels = 0
+        assert_eq!(
+            AudioChunk::decode_bytes(&bad),
+            Err(AudioError::InvalidFormat {
+                sample_rate: 48_000,
+                channels: 0
+            })
+        );
     }
 }

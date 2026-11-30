@@ -92,7 +92,7 @@ impl CoreAudioClockDriver {
     pub fn render_from_host_ticks(
         &self,
         renderer: &mut AudioRenderer,
-        queue: &RetainingQueue,
+        queue: &mut RetainingQueue,
         m_host_time_ticks: u64,
         out_interleaved_stereo: &mut [f32],
     ) -> (usize, TimeUs) {
@@ -237,7 +237,7 @@ mod coreaudio_ffi {
 }
 
 struct RenderCallbackContext {
-    queue: Arc<RetainingQueue>,
+    queue: RetainingQueue,
     renderer: AudioRenderer,
     timebase: MachTimebase,
     output_latency_us: i64,
@@ -290,7 +290,7 @@ unsafe extern "C" fn coreaudio_render_proc(
             let out_slice =
                 unsafe { std::slice::from_raw_parts_mut(buf.m_data as *mut f32, total_samples) };
             let frames = ctx.renderer.render_callback(
-                &ctx.queue,
+                &mut ctx.queue,
                 m_host_time_us,
                 ctx.output_latency_us,
                 out_slice,
@@ -305,7 +305,7 @@ unsafe extern "C" fn coreaudio_render_proc(
 
 impl MacCoreAudioOutput {
     #[cfg(target_os = "macos")]
-    pub fn start(queue: Arc<RetainingQueue>, renderer: AudioRenderer) -> Result<Self> {
+    pub fn start(queue: RetainingQueue, renderer: AudioRenderer) -> Result<Self> {
         use coreaudio_ffi::*;
 
         let desc = AudioComponentDescription {
@@ -439,7 +439,7 @@ impl MacCoreAudioOutput {
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub fn start(_queue: Arc<RetainingQueue>, _renderer: AudioRenderer) -> Result<Self> {
+    pub fn start(_queue: RetainingQueue, _renderer: AudioRenderer) -> Result<Self> {
         bail!("MacCoreAudioOutput is only supported on macOS")
     }
 
@@ -484,12 +484,10 @@ mod tests {
 
     #[test]
     fn mach_timebase_converts_apple_silicon_ticks_to_microseconds() {
-        // Apple Silicon typical mach_timebase_info: numer = 125, denom = 3 (24 MHz counter -> 41.666 ns/tick)
         let tb = MachTimebase {
             numer: 125,
             denom: 3,
         };
-        // 24_000_000 ticks = 1.0 second = 1_000_000 us
         assert_eq!(tb.ticks_to_micros(24_000_000), 1_000_000);
 
         let sys_tb = MachTimebase::system();
@@ -499,18 +497,17 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_coreaudio_output_unit_starts_and_fires_real_host_time_callbacks() {
+        use crate::audio::{AudioChunk, DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE};
+        use crate::timeline::{Beats, GhostXForm};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicI64, Ordering};
         use std::time::Duration;
-        use crate::audio::{AudioChunk, DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE};
-        use crate::timeline::{Beats, GhostXForm};
 
         let tb = MachTimebase::system();
         let now_us = tb.now_micros();
         assert!(now_us > 0);
 
-        let queue = Arc::new(RetainingQueue::new(64));
-        // Push 10 chunks (100ms) of low-amplitude 24/48 test tone starting at now_us
+        let queue = RetainingQueue::new(64);
         for seq in 0..10_u64 {
             let begin_us = now_us + (seq as i64) * 10_000;
             let samples = vec![50_000_i32; 480 * 2];
@@ -533,11 +530,10 @@ mod tests {
             playhead.clone(),
         );
 
-        let output = MacCoreAudioOutput::start(queue.clone(), renderer)
+        let output = MacCoreAudioOutput::start(queue, renderer)
             .expect("CoreAudio DefaultOutput AudioUnit should initialize and start");
         assert!(output.output_latency_us() >= 0);
 
-        // Wait up to 500ms for real CoreAudio hardware thread to invoke our render callback
         let start = std::time::Instant::now();
         while output.callback_count() < 2 && start.elapsed() < Duration::from_millis(500) {
             std::thread::sleep(Duration::from_millis(10));

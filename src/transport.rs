@@ -9,14 +9,14 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, RwLock, broadcast};
+use tokio::sync::{RwLock, broadcast, watch};
 use tokio::task::JoinHandle;
 use unison::network::context::ConnectionContext;
 use unison::network::server::ServerHandle;
@@ -44,6 +44,9 @@ pub const AUDIO_FEED_CHANNEL: &str = "burst.audio.feed";
 
 pub const METHOD_JOIN: &str = "Join";
 pub const METHOD_FEED_STATE: &str = "FeedState";
+
+/// 512 slots * 10ms = 5.12 seconds of lock-free retained audio window capacity.
+pub const DEFAULT_AUDIO_QUEUE_CAPACITY: usize = 512;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct JoinReply {
@@ -347,12 +350,10 @@ pub struct BurstViewer {
     client: ProtocolClient,
     control: UnisonChannel,
     timeline: Timeline,
-    audio_queue: Arc<RetainingQueue>,
-    audio_received_count: Arc<AtomicUsize>,
-    audio_notify: Arc<Notify>,
+    audio_queue: Option<RetainingQueue>,
+    audio_count_rx: watch::Receiver<usize>,
     state_buffer: Arc<Mutex<TimedStateBuffer>>,
-    state_received_count: Arc<AtomicUsize>,
-    state_notify: Arc<Notify>,
+    state_count_rx: watch::Receiver<usize>,
     playhead_time_us: Arc<AtomicI64>,
     latency_offset_us: i64,
     renderer: AudioRenderer,
@@ -370,9 +371,7 @@ impl BurstViewer {
             .await
             .context("Viewer failed to connect to BurstServer")?;
         let control = client.open_channel(CONTROL_CHANNEL).await?;
-        let reply: JoinReply = control
-            .request(METHOD_JOIN, &serde_json::json!({}))
-            .await?;
+        let reply: JoinReply = control.request(METHOD_JOIN, &serde_json::json!({})).await?;
 
         let state_stream = state_acceptor
             .wait(FEED_PATIENCE)
@@ -383,15 +382,14 @@ impl BurstViewer {
             .await
             .map_err(|e| anyhow!("failed to accept audio feed: {e}"))?;
 
-        let audio_queue = Arc::new(RetainingQueue::new(256));
-        let audio_received_count = Arc::new(AtomicUsize::new(0));
-        let audio_notify = Arc::new(Notify::new());
+        let audio_queue = RetainingQueue::new(DEFAULT_AUDIO_QUEUE_CAPACITY);
+        let audio_writer = audio_queue.writer();
+        let (audio_count_tx, audio_count_rx) = watch::channel(0_usize);
 
         let mut initial_state_buf = TimedStateBuffer::new();
         initial_state_buf.apply_snapshot(reply.slots);
         let state_buffer = Arc::new(Mutex::new(initial_state_buf));
-        let state_received_count = Arc::new(AtomicUsize::new(0));
-        let state_notify = Arc::new(Notify::new());
+        let (state_count_tx, state_count_rx) = watch::channel(0_usize);
 
         let playhead_time_us = Arc::new(AtomicI64::new(reply.timeline.time_origin_us.0));
         let renderer = AudioRenderer::new(
@@ -403,30 +401,36 @@ impl BurstViewer {
 
         // Spawn Reliable State Lane receiver task
         let state_buf_clone = state_buffer.clone();
-        let state_count_clone = state_received_count.clone();
-        let state_notify_clone = state_notify.clone();
         let state_task = tokio::spawn(async move {
+            let mut count = 0_usize;
             while let Ok(TypedFrame::Raw(bytes)) = state_stream.recv_typed_frame().await {
                 if let Ok(update) = serde_json::from_slice::<TimedSlotUpdate>(&bytes) {
                     if let Ok(mut guard) = state_buf_clone.lock() {
                         guard.schedule_update(update);
                     }
-                    state_count_clone.fetch_add(1, Ordering::Release);
-                    state_notify_clone.notify_waiters();
+                    count += 1;
+                    let _ = state_count_tx.send(count);
                 }
             }
         });
 
-        // Spawn Reliable Audio Lane receiver task -> pushes directly into Lock-Free RetainingQueue
-        let q_clone = audio_queue.clone();
-        let count_clone = audio_received_count.clone();
-        let audio_notify_clone = audio_notify.clone();
+        // Spawn Reliable Audio Lane receiver task -> pushes into Lock-Free RetainingQueue with backpressure
         let audio_task = tokio::spawn(async move {
+            let mut count = 0_usize;
             while let Ok(TypedFrame::Raw(bytes)) = audio_stream.recv_typed_frame().await {
-                if let Ok(chunk) = AudioChunk::decode_bytes(&bytes) {
-                    if q_clone.push_chunk(chunk) {
-                        count_clone.fetch_add(1, Ordering::Release);
-                        audio_notify_clone.notify_waiters();
+                if let Ok(mut chunk) = AudioChunk::decode_bytes(&bytes) {
+                    loop {
+                        match audio_writer.try_push_chunk(chunk) {
+                            Ok(()) => {
+                                count += 1;
+                                let _ = audio_count_tx.send(count);
+                                break;
+                            }
+                            Err(returned) => {
+                                chunk = returned;
+                                tokio::time::sleep(Duration::from_millis(2)).await;
+                            }
+                        }
                     }
                 }
             }
@@ -436,12 +440,10 @@ impl BurstViewer {
             client,
             control,
             timeline: reply.timeline,
-            audio_queue,
-            audio_received_count,
-            audio_notify,
+            audio_queue: Some(audio_queue),
+            audio_count_rx,
             state_buffer,
-            state_received_count,
-            state_notify,
+            state_count_rx,
             playhead_time_us,
             latency_offset_us,
             renderer,
@@ -451,10 +453,6 @@ impl BurstViewer {
 
     pub fn timeline(&self) -> Timeline {
         self.timeline
-    }
-
-    pub fn audio_queue(&self) -> &Arc<RetainingQueue> {
-        &self.audio_queue
     }
 
     pub fn playhead_time_us(&self) -> TimeUs {
@@ -477,8 +475,12 @@ impl BurstViewer {
         output_latency_us: i64,
         out_interleaved_stereo: &mut [f32],
     ) -> usize {
+        let Some(queue) = self.audio_queue.as_mut() else {
+            out_interleaved_stereo.fill(0.0);
+            return 0;
+        };
         self.renderer.render_callback(
-            &self.audio_queue,
+            queue,
             m_host_time_us,
             output_latency_us,
             out_interleaved_stereo,
@@ -486,15 +488,18 @@ impl BurstViewer {
     }
 
     /// Mac 実機の CoreAudio DefaultOutput AudioUnit を起動し、
-    /// QUIC Audio Lane から到着する 24-bit/48kHz チャンクを実時間出力しつつ `playhead_time_us` を進める。
-    pub fn start_coreaudio_output(&self) -> Result<MacCoreAudioOutput> {
+    /// `RetainingQueue` の Reader 所有権を CoreAudio リアルタイムスレッドに移して実時間出力を開始する。
+    pub fn start_coreaudio_output(&mut self) -> Result<MacCoreAudioOutput> {
+        let Some(queue) = self.audio_queue.take() else {
+            bail!("CoreAudio output has already been started for this BurstViewer");
+        };
         let hw_renderer = AudioRenderer::new(
             GhostXForm::default(),
             self.latency_offset_us,
             DEFAULT_SAMPLE_RATE,
             self.playhead_time_us.clone(),
         );
-        MacCoreAudioOutput::start(self.audio_queue.clone(), hw_renderer)
+        MacCoreAudioOutput::start(queue, hw_renderer)
     }
 
     /// CoreAudio が公開した最新の `playhead_time_us` に達した空間状態をすべて反映して取得する。
@@ -504,27 +509,23 @@ impl BurstViewer {
         guard.advance_to(playhead).clone()
     }
 
-    pub async fn wait_for_audio_chunks(&self, target_count: usize, timeout: Duration) -> Result<()> {
-        tokio::time::timeout(timeout, async {
-            loop {
-                if self.audio_received_count.load(Ordering::Acquire) >= target_count {
-                    return;
-                }
-                self.audio_notify.notified().await;
-            }
+    pub async fn wait_for_audio_chunks(
+        &self,
+        target_count: usize,
+        timeout: Duration,
+    ) -> Result<()> {
+        let mut rx = self.audio_count_rx.clone();
+        tokio::time::timeout(timeout, async move {
+            let _ = rx.wait_for(|&c| c >= target_count).await;
         })
         .await
         .context("timed out waiting for audio chunks")
     }
 
     pub async fn wait_for_pending_state(&self, timeout: Duration) -> Result<()> {
-        tokio::time::timeout(timeout, async {
-            loop {
-                if self.state_received_count.load(Ordering::Acquire) >= 1 {
-                    return;
-                }
-                self.state_notify.notified().await;
-            }
+        let mut rx = self.state_count_rx.clone();
+        tokio::time::timeout(timeout, async move {
+            let _ = rx.wait_for(|&c| c >= 1).await;
         })
         .await
         .context("timed out waiting for state update")

@@ -51,11 +51,7 @@ async fn main() -> Result<()> {
 }
 
 /// 24-bit / 48kHz 4つ打ちクラブキック＋コードシンセ波形を生成する（1フレーム分の L/R サンプル）
-fn synthesize_club_frame_s24(
-    beat_pos: f64,
-    time_in_beat_sec: f64,
-    beat_index: u32,
-) -> (i32, i32) {
+fn synthesize_club_frame_s24(beat_pos: f64, time_in_beat_sec: f64, beat_index: u32) -> (i32, i32) {
     // 1. 4-on-the-floor Kick drum: pitch envelope 130Hz -> 48Hz over 120ms
     let kick_env = (-time_in_beat_sec * 14.0).exp();
     let kick_freq = 48.0 + 82.0 * (-time_in_beat_sec * 35.0).exp();
@@ -106,7 +102,7 @@ async fn run_demo(bpm: f64, total_beats: u32) -> Result<()> {
         )
         .await?;
 
-    let viewer = BurstViewer::join(addr, 40_000).await?;
+    let mut viewer = BurstViewer::join(addr, 40_000).await?;
     let hw_output = viewer.start_coreaudio_output()?;
     println!(
         "Viewer joined field & started Mac CoreAudio DefaultOutput (hardware outputLatency={}us)",
@@ -138,8 +134,7 @@ async fn run_demo(bpm: f64, total_beats: u32) -> Result<()> {
     }
 
     // Stream 24-bit / 48kHz AudioChunks (10ms = 480 stereo frames each) over QUIC Reliable Audio Lane
-    let total_duration_us =
-        (total_beats as i64) * timeline.tempo.micros_per_beat;
+    let total_duration_us = (total_beats as i64) * timeline.tempo.micros_per_beat;
     let num_chunks = ((total_duration_us / 10_000) as u64).max(1);
     let frames_per_chunk = 480_usize;
 
@@ -178,18 +173,18 @@ async fn run_demo(bpm: f64, total_beats: u32) -> Result<()> {
     while std::time::Instant::now() < deadline {
         let playhead = viewer.playhead_time_us();
         let state = viewer.sync_spatial_state();
-        if let Some(stage) = state.get("stage") {
-            if stage.rev != last_printed_rev {
-                last_printed_rev = stage.rev;
-                let current_beat = (timeline.to_beats(playhead).0 as f64) / 1_000_000.0;
-                println!(
-                    "🔊 [CoreAudio Output Sync] playhead={}us (beat {:.2}) | rendered_frames={} | stage={}",
-                    playhead.0,
-                    current_beat,
-                    hw_output.rendered_frames_total(),
-                    stage.value
-                );
-            }
+        if let Some(stage) = state.get("stage")
+            && stage.rev != last_printed_rev
+        {
+            last_printed_rev = stage.rev;
+            let current_beat = (timeline.to_beats(playhead).0 as f64) / 1_000_000.0;
+            println!(
+                "🔊 [CoreAudio Output Sync] playhead={}us (beat {:.2}) | rendered_frames={} | stage={}",
+                playhead.0,
+                current_beat,
+                hw_output.rendered_frames_total(),
+                stage.value
+            );
         }
         if playhead.0 >= end_target_us {
             break;
