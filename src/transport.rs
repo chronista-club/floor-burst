@@ -27,6 +27,7 @@ use unison::network::{
 use unison::sync::{FEED_PATIENCE, FeedAcceptor};
 
 use crate::audio::{AudioChunk, DEFAULT_SAMPLE_RATE};
+use crate::club::{CLUB_BLUEPRINT_SLOT, ClubBlueprint, EvaluatedSceneFrame, evaluate_scene};
 use crate::macos_audio::MacCoreAudioOutput;
 use crate::queue::RetainingQueue;
 use crate::renderer::AudioRenderer;
@@ -507,6 +508,23 @@ impl BurstViewer {
         let playhead = self.playhead_time_us();
         let mut guard = self.state_buffer.lock().expect("state_buffer lock");
         guard.advance_to(playhead).clone()
+    }
+
+    /// 現在の `playhead_time_us` における空間状態を同期し、
+    /// `.club` slot に KDL Blueprint が入っていればそれを（無ければ `fallback_club` を）用いて
+    /// 3D 描画用の `EvaluatedSceneFrame` を導出する。
+    pub fn evaluate_current_scene(&self, fallback_club: &ClubBlueprint) -> EvaluatedSceneFrame {
+        let playhead = self.playhead_time_us();
+        let slots = {
+            let mut guard = self.state_buffer.lock().expect("state_buffer lock");
+            guard.advance_to(playhead).clone()
+        };
+        let dynamic_club = slots
+            .get(CLUB_BLUEPRINT_SLOT)
+            .and_then(|entry| entry.value.as_str())
+            .and_then(|kdl_src| ClubBlueprint::parse_kdl(kdl_src).ok());
+        let club_ref = dynamic_club.as_ref().unwrap_or(fallback_club);
+        evaluate_scene(club_ref, &self.timeline, playhead, &slots)
     }
 
     pub async fn wait_for_audio_chunks(

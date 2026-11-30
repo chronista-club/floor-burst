@@ -1,0 +1,62 @@
+// 3D Live Concert Arena Blueprint (差し替え可能な別オーナー・別コンセプトの club)
+// センター円形ステージ + 3D クレストエンブレム + 4本のペンライト・アリーнатаワー
+
+club "starlight-arena" owner="knight-order" {
+    ambient color="#0b0718" fog-density=0.015
+
+    camera "wide" pos="0.0, 6.5, 13.5" target="0.0, 1.8, -1.5" fov=58.0 orbit-speed=0.12
+    camera "orbit" pos="0.0, 4.2, 10.0" target="0.0, 2.0, -1.5" fov=48.0 orbit-speed=0.55
+    camera "drop-closeup" pos="0.0, 2.3, 5.2" target="0.0, 2.2, -1.5" fov=38.0 orbit-speed=0.22
+
+    entity "arena-floor" {
+        model primitive="cylinder" size="16.0, 0.15, 16.0"
+        transform pos="0.0, -0.08, -1.5"
+        shader kind="cyber-grid" metal="shaders/floor_grid.metal" base-color="#140d2b"
+        bind slot="floor"
+    }
+
+    entity "center-stage" {
+        model primitive="cylinder" size="5.2, 0.5, 5.2"
+        transform pos="0.0, 0.25, -1.5"
+        shader kind="emissive" base-color="#2b1954"
+        bind slot="floor"
+    }
+
+    entity "star-crest" {
+        model asset="assets/star_crest.obj" primitive="sphere" size="1.8, 1.8, 1.8"
+        transform pos="0.0, 2.4, -1.5" rot="0.0, 0.0, 0.0" scale="1.0, 1.0, 1.0"
+        shader kind="holo-core" metal="shaders/holo_core.metal" base-color="#ffd166"
+        light kind="omni" intensity=3.2
+        bind slot="stage"
+    }
+
+    entity "tower-nw" {
+        model primitive="cylinder" size="0.35, 5.5, 0.35"
+        transform pos="-4.5, 2.75, -4.5"
+        shader kind="laser-beam" base-color="#ff4d8d"
+        light kind="spot" intensity=2.0
+        bind slot="laser"
+    }
+
+    entity "tower-ne" {
+        model primitive="cylinder" size="0.35, 5.5, 0.35"
+        transform pos="4.5, 2.75, -4.5"
+        shader kind="laser-beam" base-color="#ff4d8d"
+        light kind="spot" intensity=2.0
+        bind slot="laser"
+    }
+
+    entity "tower-sw" {
+        model primitive="cylinder" size="0.35, 4.5, 0.35"
+        transform pos="-5.2, 2.25, 1.5"
+        shader kind="laser-beam" base-color="#72efdd"
+        bind slot="laser"
+    }
+
+    entity "tower-se" {
+        model primitive="cylinder" size="0.35, 4.5, 0.35"
+        transform pos="5.2, 2.25, 1.5"
+        shader kind="laser-beam" base-color="#72efdd"
+        bind slot="laser"
+    }
+}

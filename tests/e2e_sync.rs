@@ -216,3 +216,105 @@ async fn e2e_quic_to_real_macos_coreaudio_hardware_callback_synchronizes_state()
     viewer.close().await;
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn e2e_replaceable_club_blueprint_swaps_entities_and_cameras_on_beat_drop() {
+    use floor_burst::club::{CLUB_BLUEPRINT_SLOT, ClubBlueprint};
+
+    let underground_kdl = include_str!("../clubs/underground-floor.kdl");
+    let arena_kdl = include_str!("../clubs/live-arena.kdl");
+    let fallback_club = ClubBlueprint::parse_kdl(underground_kdl).unwrap();
+
+    let timeline = Timeline {
+        tempo: Tempo::from_bpm(120.0), // 500_000 us per beat
+        beat_origin: Beats(0),
+        time_origin_us: TimeUs(1_000_000),
+    };
+
+    let server = BurstServer::start("127.0.0.1:0", timeline)
+        .await
+        .expect("server start");
+    let addr = server.local_addr();
+
+    let feeder = BurstFeeder::connect(addr).await.expect("feeder connect");
+    // Initial club is mako-underground
+    feeder
+        .feed_state(
+            CLUB_BLUEPRINT_SLOT,
+            TimeUs(1_000_000),
+            json!(underground_kdl),
+        )
+        .await
+        .expect("feed initial club");
+    feeder
+        .feed_state("camera", TimeUs(1_000_000), json!({ "rig": "wide" }))
+        .await
+        .expect("feed initial camera");
+
+    let mut viewer = BurstViewer::join(addr, 50_000).await.expect("viewer join");
+
+    // At t = 1_500_000 us (Beat 1.0), hot-swap the field's club to starlight-arena and camera to drop-closeup!
+    feeder
+        .feed_state(CLUB_BLUEPRINT_SLOT, TimeUs(1_500_000), json!(arena_kdl))
+        .await
+        .expect("feed swap club");
+    feeder
+        .feed_state(
+            "camera",
+            TimeUs(1_500_000),
+            json!({ "rig": "drop-closeup" }),
+        )
+        .await
+        .expect("feed drop camera");
+
+    let samples = vec![300_000_i32; 480 * 2];
+    let c0 = AudioChunk::from_s24_frames(
+        0,
+        TimeUs(1_000_000),
+        Beats(0),
+        DEFAULT_SAMPLE_RATE,
+        DEFAULT_CHANNELS,
+        &samples,
+    );
+    let c1 = AudioChunk::from_s24_frames(
+        1,
+        TimeUs(1_500_000),
+        Beats(MICROBEATS_PER_BEAT),
+        DEFAULT_SAMPLE_RATE,
+        DEFAULT_CHANNELS,
+        &samples,
+    );
+    feeder.feed_audio(&c0).await.unwrap();
+    feeder.feed_audio(&c1).await.unwrap();
+
+    viewer
+        .wait_for_audio_chunks(2, Duration::from_secs(3))
+        .await
+        .unwrap();
+    viewer
+        .wait_for_pending_state(Duration::from_secs(3))
+        .await
+        .unwrap();
+
+    let mut out = vec![0.0_f32; 480 * 2];
+
+    // 1. At playhead = 1_000_000 us, Viewer renders mako-underground with dj-monolith and wide camera
+    viewer.render_coreaudio_frame(1_040_000, 10_000, &mut out);
+    let scene_1 = viewer.evaluate_current_scene(&fallback_club);
+    assert_eq!(scene_1.club_name, "mako-underground");
+    assert_eq!(scene_1.owner, "mako");
+    assert_eq!(scene_1.active_camera.id, "wide");
+    assert!(scene_1.entities.iter().any(|e| e.id == "dj-monolith"));
+
+    // 2. At playhead = 1_500_000 us, Viewer seamlessly switches to starlight-arena with star-crest and drop-closeup camera!
+    viewer.render_coreaudio_frame(1_540_000, 10_000, &mut out);
+    let scene_2 = viewer.evaluate_current_scene(&fallback_club);
+    assert_eq!(scene_2.club_name, "starlight-arena");
+    assert_eq!(scene_2.owner, "knight-order");
+    assert_eq!(scene_2.active_camera.id, "drop-closeup");
+    assert!(scene_2.entities.iter().any(|e| e.id == "star-crest"));
+
+    feeder.close().await;
+    viewer.close().await;
+    server.shutdown().await;
+}

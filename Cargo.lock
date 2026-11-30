@@ -509,6 +509,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "clap",
+ "club-kdl",
  "club-unison",
  "serde",
  "serde_json",
