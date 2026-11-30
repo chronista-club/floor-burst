@@ -1,12 +1,12 @@
 # 01. 共通 Timeline と Lock-Free Audio / Field 同期バッファ設計
 
 > **Status**: Draft
-> **Related**: spec 01 (`docs/spec/01-floor-burst.md`)、`mem_1ChYmtCKck91QnJFXzXetU`、`mem_1ChYozhYAyPTjN3HD1AjFb`
+> **Related**: spec 01 (`docs/spec/01-floor-burst.md`)、`mem_1ChYmtCKck91QnJFXzXetU`、`mem_1ChYozhYAyPTjN3HD1AjFb`、`mem_1ChYqPt1E4nDXjbM4P3xSh`、`mem_1ChYqo1fz7JKpBGeEDTpRk`、`mem_1ChYqoEqzifLSKCqyQU1UG`
 > **対象**: `docs/design/01-timeline-audio-sync.md`
 
 ## Abstract
 
-spec 01（共通時間による Audio 24/48 と Field 状態の同期配信）を実現するためのアーキテクチャとバッファ設計を定義する。Ableton Link / LinkAudio の設計知見（`Timeline` 全単射、`GhostXForm` クロック変換、Lock-Free Multi-Slot Retaining Queue、CoreAudio 出力時刻基準のドリフト吸収補間）を取り入れ、`club-field` / `club-unison` 上に構成する。
+spec 01（共通時間による Audio 24/48 と Field 状態の同期配信）を実現するためのアーキテクチャとバッファ設計を定義する。Ableton Link / LinkAudio の設計知見（`Timeline` 全単射、`GhostXForm` クロック変換、Lock-Free Multi-Slot Retaining Queue、CoreAudio 出力時刻基準のドリフト吸収補間）を取り入れ、QUIC 上の信頼度分離された専用レーン（Reliable State Stream ＋ Reliable Audio Stream、および将来のフロア位置同期用 Unreliable Datagram）の上に構成する。
 
 ## Architecture
 
@@ -18,9 +18,10 @@ flowchart LR
     FState["Field State Feeder\n(slot, value, at_time_us)"]
   end
 
-  subgraph FieldServer["club-field (Origin / Relay)"]
-    Slots["State Slots\n(timeline, light, scene...)"]
-    AudioStream["Audio Stream Relay\n(QUIC / club-unison)"]
+  subgraph FieldServer["Field Server (QUIC Transport)"]
+    Slots["State Lane (Reliable QUIC Stream)\nSnapshot + Timed Slot Updates"]
+    AudioStream["Audio Lane (Reliable QUIC Stream)\nContinuous 24/48 AudioChunk"]
+    PresenceDg["Floor Presence Lane (Future: QUIC Datagram)\nUnreliable Avatar Position Sync"]
   end
 
   subgraph Viewer["Viewer (Mac / Vision Pro Native)"]
@@ -34,15 +35,25 @@ flowchart LR
   FClock --> FAudio
   FClock --> FState
   FAudio -->|"AudioChunk (seq, begin_time_us, 24/48 PCM)"| AudioStream
-  FState -->|"Slot Update (rev, at_time_us, value)"| Slots
-  AudioStream --> NetRx
-  Slots --> NetRx
+  FState -->|"TimedSlotUpdate (rev, at_time_us, value)"| Slots
+  AudioStream -->|"Reliable Stream"| NetRx
+  Slots -->|"Reliable Stream"| NetRx
   NetRx --> LFQueue
   NetRx --> SlaveState
   LFQueue -->|"target_time window (cubic interp)"| CoreAudio
   CoreAudio -->|"playhead target_time_us"| Renderer
   SlaveState -->|"state at <= target_time_us"| Renderer
 ```
+
+## Transport Reliability Tiering（データの性質による信頼度の分離）
+
+1 つの QUIC コネクション上で、データの性質（途切れたら体験が壊れるか／最新値で上書きされればよいか）に応じて経路を明確に分ける：
+
+| レーン | QUIC 経路 | 運ぶデータ | 理由 |
+|---|---|---|---|
+| **Audio Lane** | **Reliable Stream** | `AudioChunk`（24-bit / 48kHz PCM） | 音は 1 パケットでも欠落して途切れると「気持ち良い状態が途切れてしまう」ため。ジッターは Viewer 側の `Timeline` 再生オフセットと Lock-Free Queue で吸収し、波形欠落ゼロを保証する。 |
+| **State Lane** | **Reliable Stream** | `Timeline` および空間状態（`light`, `scene`, `color` 等の `(rev, at_time_us, value)`） | 空間演出の切り替わりや基準タイムラインの欠落を防ぎ、途中入場（Late Join）時には全 slot の最新スナップショットを即座に渡すため。 |
+| **Floor Presence Lane（将来）** | **Unreliable Datagram** | フロアに入ってくる観客（人）の位置・姿勢同期 | 高頻度に更新され、パケットロスしても次の位置フレームが届けば問題なく、再送による Head-of-Line Blocking を避けるべきデータであるため。 |
 
 ## Data Model
 
@@ -101,6 +112,16 @@ Mac / Vision Pro の CoreAudio レンダーコールバックでは、以下の�
 4. **Field State の同期反映**:
    算出した現在の再生時刻 `target_begin`（`playhead_time_us`）を共有 atomic 変数に公開し、描画スレッド（Metal / RealityKit）は `at_time_us <= playhead_time_us` の状態を適用する。
 
+## やってはいけない（Anti-Patterns / Invariants）
+
+- **オーディオを Unreliable（パケット欠落許容）な経路で送ってはいけない**:
+  視覚情報（フロア上の人の位置など）はフレーム補間や予測である程度ごまかせるが、**音の途切れ・クリックノイズは人間の耳に対して一切ごまかせず、気持ち良い状態が即座に壊れる**。音は必ず Reliable Stream で欠落なく届け、ネットワーク揺らぎは Timeline の再生オフセット（ジッターバッファ）と Lock-Free Queue で吸収する。
+- **CoreAudio コールバック内でロック（`Mutex`）やヒープアロケーション（`Vec::push` / `Box::new`）を行ってはいけない**:
+  リアルタイムオーディオスレッドでのロック待ちやアロケーションは優先度逆転による音飛び（グリッチ）の原因となる。必ず事前確保済みの `RetainingQueue`（4 atomic インデックス）を用いる。
+- **空間状態の時計とオーディオの時計を別々に進めてはいけない**:
+  壁時計（`Instant::now()`）で直接空間状態を描画すると、オーディオの出力バッファ遅延分だけ映像が先行してしまう。必ず CoreAudio のハードウェア出力時刻（`mHostTime + outputLatency`）から逆算した `playhead_time_us` を唯一の再生ヘッドとする。
+
 ## Status log
 
 - 2026-11-30: 初版 Draft 作成。
+- 2026-11-30: トランスポート信頼度分離（音と空間演出 = Reliable Stream、フロアの人の位置同期 = Unreliable Datagram）と「視覚はごまかせても音はごまかせない」原則を追記。

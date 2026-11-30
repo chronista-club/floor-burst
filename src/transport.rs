@@ -1,0 +1,525 @@
+//! QUIC Reliable 2-Lane Transport (State Lane + Audio Lane).
+//!
+//! - **State Lane (`burst.state.feed`)**: Reliable QUIC Stream。途中入場（Late Join）時に最新スナップショットを即渡し、
+//!   その後の空間状態変動を `TimedSlotUpdate (rev, at_time_us, at_beats, value)` で確実に届ける。
+//! - **Audio Lane (`burst.audio.feed`)**: Reliable QUIC Stream。24-bit / 48kHz PCM の `AudioChunk` を
+//!   JSON 等を介さず `UnisonStream::send_raw_frame` で生バイナリ転送し、Viewer の `RetainingQueue` に直結する。
+//!
+//! Memory: `mem_1ChYqo1fz7JKpBGeEDTpRk`, `mem_1ChYqoEqzifLSKCqyQU1UG`
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, RwLock, broadcast};
+use tokio::task::JoinHandle;
+use unison::network::context::ConnectionContext;
+use unison::network::server::ServerHandle;
+use unison::network::stream::TypedFrame;
+use unison::network::{
+    MessageType, NetworkError, ProtocolClient, ProtocolServer, UnisonChannel, UnisonStream,
+};
+use unison::sync::{FEED_PATIENCE, FeedAcceptor};
+
+use crate::audio::{AudioChunk, DEFAULT_SAMPLE_RATE};
+use crate::queue::RetainingQueue;
+use crate::renderer::AudioRenderer;
+use crate::state::{TimedSlotUpdate, TimedSlotValue, TimedStateBuffer};
+use crate::timeline::{GhostXForm, TimeUs, Timeline};
+
+pub const FLOOR_BURST_KDL: &str = include_str!("../schemas/floor_burst.kdl");
+pub const PROTOCOL_NAME: &str = "floor-burst";
+pub const NAMESPACE: &str = "club.chronista.floor_burst";
+
+pub const CONTROL_CHANNEL: &str = "burst.control";
+pub const AUDIO_INGEST_CHANNEL: &str = "burst.audio.ingest";
+pub const STATE_FEED_CHANNEL: &str = "burst.state.feed";
+pub const AUDIO_FEED_CHANNEL: &str = "burst.audio.feed";
+
+pub const METHOD_JOIN: &str = "Join";
+pub const METHOD_FEED_STATE: &str = "FeedState";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JoinReply {
+    pub timeline: Timeline,
+    pub slots: BTreeMap<String, TimedSlotValue>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FeedStateRequest {
+    pub slot: String,
+    pub at_time_us: TimeUs,
+    pub value: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FeedStateReply {
+    pub entry: TimedSlotValue,
+}
+
+struct HubState {
+    timeline: Timeline,
+    next_rev: u64,
+    slots: BTreeMap<String, TimedSlotValue>,
+}
+
+struct BurstHub {
+    state: RwLock<HubState>,
+    state_tx: broadcast::Sender<TimedSlotUpdate>,
+    audio_tx: broadcast::Sender<Bytes>,
+}
+
+impl BurstHub {
+    fn new(timeline: Timeline) -> Self {
+        let (state_tx, _) = broadcast::channel(512);
+        let (audio_tx, _) = broadcast::channel(1024);
+        Self {
+            state: RwLock::new(HubState {
+                timeline,
+                next_rev: 1,
+                slots: BTreeMap::new(),
+            }),
+            state_tx,
+            audio_tx,
+        }
+    }
+
+    async fn snapshot(&self) -> JoinReply {
+        let guard = self.state.read().await;
+        JoinReply {
+            timeline: guard.timeline,
+            slots: guard.slots.clone(),
+        }
+    }
+
+    async fn apply_state(&self, req: FeedStateRequest) -> TimedSlotValue {
+        let mut guard = self.state.write().await;
+        let rev = guard.next_rev;
+        guard.next_rev += 1;
+        let at_beats = guard.timeline.to_beats(req.at_time_us);
+        let entry = TimedSlotValue {
+            rev,
+            at_time_us: req.at_time_us,
+            at_beats,
+            value: req.value,
+        };
+        guard.slots.insert(req.slot.clone(), entry.clone());
+        drop(guard);
+
+        let _ = self.state_tx.send(TimedSlotUpdate {
+            slot: req.slot,
+            entry: entry.clone(),
+        });
+        entry
+    }
+
+    fn broadcast_audio(&self, raw_chunk: Bytes) {
+        let _ = self.audio_tx.send(raw_chunk);
+    }
+}
+
+/// Field Server: QUIC 上で Reliable State Lane と Reliable Audio Lane を中継・配信する。
+pub struct BurstServer {
+    handle: ServerHandle,
+    hub: Arc<BurstHub>,
+}
+
+impl BurstServer {
+    pub async fn start(listen: &str, initial_timeline: Timeline) -> Result<Self> {
+        let hub = Arc::new(BurstHub::new(initial_timeline));
+        let server =
+            ProtocolServer::with_identity(PROTOCOL_NAME, env!("CARGO_PKG_VERSION"), NAMESPACE);
+        server.enable_discovery(FLOOR_BURST_KDL).await?;
+
+        let hub_ctrl = hub.clone();
+        server
+            .register_channel(CONTROL_CHANNEL, move |ctx, stream| {
+                let hub = hub_ctrl.clone();
+                async move { serve_control(hub, ctx, Arc::new(UnisonChannel::new(stream))).await }
+            })
+            .await;
+
+        let hub_audio = hub.clone();
+        server
+            .register_channel(AUDIO_INGEST_CHANNEL, move |_ctx, stream| {
+                let hub = hub_audio.clone();
+                async move { serve_audio_ingest(hub, stream).await }
+            })
+            .await;
+
+        let handle = Arc::new(server).listener(listen).spawn().await?;
+        Ok(Self { handle, hub })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.handle.local_addr()
+    }
+
+    pub async fn shutdown(self) {
+        let _ = self.handle.shutdown().await;
+    }
+
+    /// サーバーに直接空間状態を投入するヘルパー
+    pub async fn feed_state(
+        &self,
+        slot: impl Into<String>,
+        at_time_us: TimeUs,
+        value: serde_json::Value,
+    ) -> TimedSlotValue {
+        self.hub
+            .apply_state(FeedStateRequest {
+                slot: slot.into(),
+                at_time_us,
+                value,
+            })
+            .await
+    }
+
+    /// サーバーに直接 24/48 AudioChunk を投入するヘルパー
+    pub fn feed_audio(&self, chunk: &AudioChunk) {
+        self.hub.broadcast_audio(chunk.encode_bytes());
+    }
+}
+
+async fn serve_control(
+    hub: Arc<BurstHub>,
+    ctx: Arc<ConnectionContext>,
+    channel: Arc<UnisonChannel>,
+) -> std::result::Result<(), NetworkError> {
+    let mut forwarders: Vec<JoinHandle<()>> = Vec::new();
+
+    let res = loop {
+        let message = match channel.recv().await {
+            Ok(msg) if msg.msg_type == MessageType::Request => msg,
+            Ok(_) => continue,
+            Err(err) if err.is_normal_close() => break Ok(()),
+            Err(err) => break Err(err),
+        };
+
+        match message.method.as_str() {
+            METHOD_JOIN => {
+                // Subscribe to state & audio broadcasts BEFORE taking snapshot so no update is missed
+                let mut state_rx = hub.state_tx.subscribe();
+                let mut audio_rx = hub.audio_tx.subscribe();
+                let snapshot = hub.snapshot().await;
+
+                let state_stream = ctx.open_server_stream(STATE_FEED_CHANNEL).await?;
+                let audio_stream = ctx.open_server_stream(AUDIO_FEED_CHANNEL).await?;
+
+                let state_task = tokio::spawn(async move {
+                    while let Ok(update) = state_rx.recv().await {
+                        let Ok(bytes) = serde_json::to_vec(&update) else {
+                            continue;
+                        };
+                        if state_stream.send_raw_frame(&bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = state_stream.close_stream().await;
+                });
+
+                let audio_task = tokio::spawn(async move {
+                    while let Ok(raw_chunk) = audio_rx.recv().await {
+                        if audio_stream.send_raw_frame(&raw_chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = audio_stream.close_stream().await;
+                });
+
+                forwarders.push(state_task);
+                forwarders.push(audio_task);
+
+                channel
+                    .send_response(message.id, &message.method, &snapshot)
+                    .await?;
+            }
+            METHOD_FEED_STATE => {
+                let req: FeedStateRequest = message
+                    .payload_as_value()
+                    .and_then(|v| serde_json::from_value(v).map_err(Into::into))?;
+                let entry = hub.apply_state(req).await;
+                channel
+                    .send_response(message.id, &message.method, &FeedStateReply { entry })
+                    .await?;
+            }
+            other => {
+                channel
+                    .send_error(
+                        message.id,
+                        other,
+                        &serde_json::json!({ "error": "unknown_method" }),
+                    )
+                    .await?;
+            }
+        }
+    };
+
+    for task in forwarders {
+        task.abort();
+    }
+    res
+}
+
+async fn serve_audio_ingest(
+    hub: Arc<BurstHub>,
+    stream: UnisonStream,
+) -> std::result::Result<(), NetworkError> {
+    loop {
+        match stream.recv_typed_frame().await {
+            Ok(TypedFrame::Raw(bytes)) => {
+                hub.broadcast_audio(Bytes::from(bytes));
+                // Send 1-byte raw ack so Feeder knows the chunk is ingested
+                stream.send_raw_frame(&[1]).await?;
+            }
+            Ok(TypedFrame::Protocol(_)) => continue,
+            Err(err) if err.is_normal_close() => break Ok(()),
+            Err(NetworkError::Quic(msg)) if msg.contains("Failed to read frame length") => {
+                break Ok(());
+            }
+            Err(err) => break Err(err),
+        }
+    }
+}
+
+/// Feeder（送り手）: 空間状態（パラメータ）と 24-bit / 48kHz AudioChunk を共通 Timeline で Field Server へ送出する。
+pub struct BurstFeeder {
+    client: ProtocolClient,
+    control: UnisonChannel,
+    audio_ingest: UnisonChannel,
+}
+
+impl BurstFeeder {
+    pub async fn connect(addr: SocketAddr) -> Result<Self> {
+        let client = ProtocolClient::insecure_localhost()?;
+        client
+            .connect(&addr.to_string())
+            .await
+            .context("Feeder failed to connect to BurstServer")?;
+        let control = client.open_channel(CONTROL_CHANNEL).await?;
+        let audio_ingest = client.open_channel(AUDIO_INGEST_CHANNEL).await?;
+        Ok(Self {
+            client,
+            control,
+            audio_ingest,
+        })
+    }
+
+    pub async fn feed_state(
+        &self,
+        slot: impl Into<String>,
+        at_time_us: TimeUs,
+        value: serde_json::Value,
+    ) -> Result<TimedSlotValue> {
+        let req = FeedStateRequest {
+            slot: slot.into(),
+            at_time_us,
+            value,
+        };
+        let reply: FeedStateReply = self.control.request(METHOD_FEED_STATE, &req).await?;
+        Ok(reply.entry)
+    }
+
+    pub async fn feed_audio(&self, chunk: &AudioChunk) -> Result<()> {
+        let wire = chunk.encode_bytes();
+        self.audio_ingest.send_raw(&wire).await?;
+        let _ack = self.audio_ingest.recv_raw().await?;
+        Ok(())
+    }
+
+    pub async fn close(self) {
+        let _ = self.audio_ingest.close().await;
+        let _ = self.control.close().await;
+        let _ = self.client.disconnect().await;
+    }
+}
+
+/// Viewer（受け手: Mac / Vision Pro ネイティブ）:
+/// Reliable State Stream と Reliable Audio Stream を受け取り、
+/// CoreAudio の出力時刻（`mHostTime + outputLatency`）で 24/48 Audio と空間状態を同期させる。
+pub struct BurstViewer {
+    client: ProtocolClient,
+    control: UnisonChannel,
+    timeline: Timeline,
+    audio_queue: Arc<RetainingQueue>,
+    audio_received_count: Arc<AtomicUsize>,
+    audio_notify: Arc<Notify>,
+    state_buffer: Arc<Mutex<TimedStateBuffer>>,
+    state_received_count: Arc<AtomicUsize>,
+    state_notify: Arc<Notify>,
+    playhead_time_us: Arc<AtomicI64>,
+    renderer: AudioRenderer,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl BurstViewer {
+    pub async fn join(addr: SocketAddr, latency_offset_us: i64) -> Result<Self> {
+        let client = ProtocolClient::insecure_localhost()?;
+        let state_acceptor = FeedAcceptor::register(&client, STATE_FEED_CHANNEL).await;
+        let audio_acceptor = FeedAcceptor::register(&client, AUDIO_FEED_CHANNEL).await;
+
+        client
+            .connect(&addr.to_string())
+            .await
+            .context("Viewer failed to connect to BurstServer")?;
+        let control = client.open_channel(CONTROL_CHANNEL).await?;
+        let reply: JoinReply = control
+            .request(METHOD_JOIN, &serde_json::json!({}))
+            .await?;
+
+        let state_stream = state_acceptor
+            .wait(FEED_PATIENCE)
+            .await
+            .map_err(|e| anyhow!("failed to accept state feed: {e}"))?;
+        let audio_stream = audio_acceptor
+            .wait(FEED_PATIENCE)
+            .await
+            .map_err(|e| anyhow!("failed to accept audio feed: {e}"))?;
+
+        let audio_queue = Arc::new(RetainingQueue::new(256));
+        let audio_received_count = Arc::new(AtomicUsize::new(0));
+        let audio_notify = Arc::new(Notify::new());
+
+        let mut initial_state_buf = TimedStateBuffer::new();
+        initial_state_buf.apply_snapshot(reply.slots);
+        let state_buffer = Arc::new(Mutex::new(initial_state_buf));
+        let state_received_count = Arc::new(AtomicUsize::new(0));
+        let state_notify = Arc::new(Notify::new());
+
+        let playhead_time_us = Arc::new(AtomicI64::new(reply.timeline.time_origin_us.0));
+        let renderer = AudioRenderer::new(
+            GhostXForm::default(),
+            latency_offset_us,
+            DEFAULT_SAMPLE_RATE,
+            playhead_time_us.clone(),
+        );
+
+        // Spawn Reliable State Lane receiver task
+        let state_buf_clone = state_buffer.clone();
+        let state_count_clone = state_received_count.clone();
+        let state_notify_clone = state_notify.clone();
+        let state_task = tokio::spawn(async move {
+            while let Ok(TypedFrame::Raw(bytes)) = state_stream.recv_typed_frame().await {
+                if let Ok(update) = serde_json::from_slice::<TimedSlotUpdate>(&bytes) {
+                    if let Ok(mut guard) = state_buf_clone.lock() {
+                        guard.schedule_update(update);
+                    }
+                    state_count_clone.fetch_add(1, Ordering::Release);
+                    state_notify_clone.notify_waiters();
+                }
+            }
+        });
+
+        // Spawn Reliable Audio Lane receiver task -> pushes directly into Lock-Free RetainingQueue
+        let q_clone = audio_queue.clone();
+        let count_clone = audio_received_count.clone();
+        let audio_notify_clone = audio_notify.clone();
+        let audio_task = tokio::spawn(async move {
+            while let Ok(TypedFrame::Raw(bytes)) = audio_stream.recv_typed_frame().await {
+                if let Ok(chunk) = AudioChunk::decode_bytes(&bytes) {
+                    if q_clone.push_chunk(chunk) {
+                        count_clone.fetch_add(1, Ordering::Release);
+                        audio_notify_clone.notify_waiters();
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            client,
+            control,
+            timeline: reply.timeline,
+            audio_queue,
+            audio_received_count,
+            audio_notify,
+            state_buffer,
+            state_received_count,
+            state_notify,
+            playhead_time_us,
+            renderer,
+            tasks: vec![state_task, audio_task],
+        })
+    }
+
+    pub fn timeline(&self) -> Timeline {
+        self.timeline
+    }
+
+    pub fn audio_queue(&self) -> &Arc<RetainingQueue> {
+        &self.audio_queue
+    }
+
+    pub fn playhead_time_us(&self) -> TimeUs {
+        TimeUs(self.playhead_time_us.load(Ordering::Acquire))
+    }
+
+    pub fn current_state(&self) -> BTreeMap<String, TimedSlotValue> {
+        self.state_buffer
+            .lock()
+            .expect("state_buffer lock")
+            .current_state()
+            .clone()
+    }
+
+    /// CoreAudio レンダーコールバック相当の 1 サイクルを実行し、
+    /// `m_host_time_us + output_latency_us` に基づくオーディオ波形を描画して `playhead_time_us` を更新する。
+    pub fn render_coreaudio_frame(
+        &mut self,
+        m_host_time_us: i64,
+        output_latency_us: i64,
+        out_interleaved_stereo: &mut [f32],
+    ) -> usize {
+        self.renderer.render_callback(
+            &self.audio_queue,
+            m_host_time_us,
+            output_latency_us,
+            out_interleaved_stereo,
+        )
+    }
+
+    /// CoreAudio が公開した最新の `playhead_time_us` に達した空間状態をすべて反映して取得する。
+    pub fn sync_spatial_state(&self) -> BTreeMap<String, TimedSlotValue> {
+        let playhead = self.playhead_time_us();
+        let mut guard = self.state_buffer.lock().expect("state_buffer lock");
+        guard.advance_to(playhead).clone()
+    }
+
+    pub async fn wait_for_audio_chunks(&self, target_count: usize, timeout: Duration) -> Result<()> {
+        tokio::time::timeout(timeout, async {
+            loop {
+                if self.audio_received_count.load(Ordering::Acquire) >= target_count {
+                    return;
+                }
+                self.audio_notify.notified().await;
+            }
+        })
+        .await
+        .context("timed out waiting for audio chunks")
+    }
+
+    pub async fn wait_for_pending_state(&self, timeout: Duration) -> Result<()> {
+        tokio::time::timeout(timeout, async {
+            loop {
+                if self.state_received_count.load(Ordering::Acquire) >= 1 {
+                    return;
+                }
+                self.state_notify.notified().await;
+            }
+        })
+        .await
+        .context("timed out waiting for state update")
+    }
+
+    pub async fn close(self) {
+        for task in self.tasks {
+            task.abort();
+        }
+        let _ = self.control.close().await;
+        let _ = self.client.disconnect().await;
+    }
+}
