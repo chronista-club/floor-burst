@@ -1,25 +1,12 @@
-# Rust
+# Rust / Cargo
 /target
-*.mp4
-/
-**/target
-*.mp4
-/
-
-# Xcode / Swift
-*.xcodeproj/
-*.xcworkspace/
-DerivedData/
-.build/
-.swiftpm/
-xcuserdata/
-
-# IDE
-.vscode/
-.idea/
 
 # macOS
 .DS_Store
 
-# VP lane
-.vp/
+# Editor / AI
+.vp/lanes/
+*.swp
+
+# Recorded Demo Videos
+*.mp4

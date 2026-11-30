@@ -1,6 +1,6 @@
 # 02. Pluggable Club Blueprint — クリエイターに解放された Field Entity と 3D Viewer の最小同期
 
-> **Status**: Draft
+> **Status**: Active
 > **Related**: spec 01 (`docs/spec/01-floor-burst.md`)、`mem_1ChYxhB8ecJYMR83rnzMiD`、`mem_1ChYxmkNXSRVAmEz8e89oC`、`mem_1ChYxxosvCqYLVQsM9dS2z`
 > **対象**: `docs/spec/02-pluggable-club-blueprint.md`
 

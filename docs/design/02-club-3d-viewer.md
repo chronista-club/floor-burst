@@ -1,6 +1,6 @@
 # 02. KDL Club Blueprint・Entity 状態評価エンジンと Mac ネイティブ 3D Viewer 設計
 
-> **Status**: Draft
+> **Status**: Active
 > **Related**: spec 02 (`docs/spec/02-pluggable-club-blueprint.md`)、design 01 (`docs/design/01-timeline-audio-sync.md`)、`mem_1ChYxmkNXSRVAmEz8e89oC`、`mem_1ChYxxosvCqYLVQsM9dS2z`
 > **対象**: `docs/design/02-club-3d-viewer.md`
 
@@ -87,3 +87,4 @@ club "mako-underground" owner="mako" {
 ## Status log
 
 - 2026-11-30: 初版 Draft 作成。
+- 2026-11-30: `v0.1.0` としてリリース（Status を Active に更新）。

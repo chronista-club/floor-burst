@@ -1,6 +1,6 @@
 # 01. floor-burst — 共通時間による Audio (24/48) と Field 状態の同期配信
 
-> **Status**: Draft
+> **Status**: Active
 > **Related**: `mem_1ChEoNp4mDRD85MRbVj698`（Chronista Club 原点）, `mem_1ChV3fj5XgSEvJgEAwoGRp`（field の原点と体験）, `mem_1ChYmtCKck91QnJFXzXetU`（floor-burst 新設とミニマム裁定）, `mem_1ChYozhYAyPTjN3HD1AjFb`（Ableton Link 調査と共通時間・24/48 設計）, `mem_1ChYqPt1E4nDXjbM4P3xSh`（既存制約を無視し直進する裁定）, `mem_1ChYqo1fz7JKpBGeEDTpRk`（データの性質による信頼度分離）, `mem_1ChYqoEqzifLSKCqyQU1UG`（アクション）
 > **対象**: `docs/spec/01-floor-burst.md`
 
