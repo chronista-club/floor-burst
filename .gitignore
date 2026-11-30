@@ -1,21 +1,12 @@
-# Rust
-/target/
-**/target/
-
-# Xcode / Swift
-*.xcodeproj/
-*.xcworkspace/
-DerivedData/
-.build/
-.swiftpm/
-xcuserdata/
-
-# IDE
-.vscode/
-.idea/
+# Rust / Cargo
+/target
 
 # macOS
 .DS_Store
 
-# VP lane
-.vp/
+# Editor / AI
+.vp/lanes/
+*.swp
+
+# Recorded Demo Videos
+*.mp4

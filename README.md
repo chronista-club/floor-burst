@@ -13,12 +13,20 @@ Chronista Club の **floor-burst** —— `field` の上に立ち上がり、演
 | [`ladyland`](https://github.com/chronista-club/ladyland) | 演奏用 macOS アプリケーション |
 | [`chronista.club`](https://github.com/chronista-club/chronista.club) | Web ポータル（`https://chronista.club`） |
 
-## ミニマムの構成（Conception）
+## ミニマムの構成（Conception → Core & E2E 最小ループ）
 
 ```
-[Feeder]                          [Field Server / Relay]            [Viewer (Mac / Vision Pro)]
-・空間の状態（固定パラメータ） ──▶  club-field                   ──▶  Slave で状態の変動を受け取り描画
-・音（24-bit / 48kHz Audio）  ──▶  (Origin ──▶ Relay ──▶ Slave) ──▶  24/48 PCM を受け取り再生
+[Feeder (Origin 送り手)]           [Field Server (QUIC Transport)]     [Viewer (Mac / Vision Pro Native)]
+・空間の状態（時刻付きパラメータ）──▶ State Lane (Reliable Stream)   ──▶ TimedStateBuffer (Snapshot + 時刻同期)
+・音（24-bit / 48kHz AudioChunk）──▶ Audio Lane (Reliable Stream)   ──▶ Lock-Free Multi-Slot Retaining Queue
+                                                                          └──▶ CoreAudio (mHostTime + outputLatency)
+```
+
+## 動かす・確かめる
+
+```bash
+cargo test              # 同期コア単体テスト (11件) ＋ QUIC Reliable 2レーン End-to-End 同期テスト
+cargo run -- demo       # Feeder ──▶ Field Server ──▶ Mac Viewer (CoreAudio 時計駆動) の最小ループ実行
 ```
 
 ## ライセンス

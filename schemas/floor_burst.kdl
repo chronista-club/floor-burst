@@ -1,0 +1,56 @@
+// floor-burst プロトコル定義 — 共通 Timeline 上の Reliable State Lane + Reliable Audio Lane
+//
+// 仕様: docs/spec/01-floor-burst.md
+// 設計: docs/design/01-timeline-audio-sync.md
+//
+// データの性質による信頼度分離（mem_1ChYqo1fz7JKpBGeEDTpRk）:
+// 1. State Lane (`burst.state.feed`, Reliable QUIC Stream):
+//    途中入場時の最新スナップショット（`JoinReply`）＋ 時刻付き空間状態変動（`TimedSlotUpdate`）
+// 2. Audio Lane (`burst.audio.feed`, Reliable QUIC Stream):
+//    自己記述ヘッダ付き 24-bit / 48kHz PCM `AudioChunk` の生バイナリストリーム（欠落ゼロ）
+// 3. Floor Presence Lane（将来拡張: Unreliable QUIC Datagram）:
+//    フロアに入る観客の位置・姿勢同期
+
+protocol "floor-burst" version="0.1.0" {
+    namespace "club.chronista.floor_burst"
+
+    channel "burst.control" from="client" lifetime="persistent" {
+        request "Join" description="Enter the field as a Viewer. Opens burst.state.feed and burst.audio.feed reliable streams and returns current Timeline + state snapshot." {
+            returns "JoinReply" {
+                field "timeline" type="json"
+                field "slots" type="json"
+            }
+        }
+
+        request "FeedState" description="Feed a timed spatial state update from Feeder." {
+            field "slot" type="string" required=#true
+            field "at_time_us" type="int" required=#true
+            field "value" type="json" required=#true
+            returns "FeedStateReply" {
+                field "entry" type="json"
+            }
+        }
+    }
+
+    channel "burst.audio.ingest" from="client" lifetime="persistent" {
+        // Feeder -> Server: Raw binary AudioChunk frame (32-byte header + 24-bit/48kHz PCM payload)
+        event "AudioChunkRaw" {
+            field "payload" type="bytes" required=#true
+        }
+    }
+
+    channel "burst.state.feed" from="server" lifetime="persistent" {
+        // Server -> Viewer: Reliable timed state update (TimedSlotUpdate)
+        event "StateUpdate" {
+            field "slot" type="string" required=#true
+            field "entry" type="json" required=#true
+        }
+    }
+
+    channel "burst.audio.feed" from="server" lifetime="persistent" {
+        // Server -> Viewer: Reliable raw binary AudioChunk stream
+        event "AudioChunkRaw" {
+            field "payload" type="bytes" required=#true
+        }
+    }
+}

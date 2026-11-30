@@ -1,0 +1,31 @@
+[package]
+name = "floor-burst"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/chronista-club/floor-burst"
+description = "Chronista Club 母艦 — 共通 Timeline による 24-bit/48kHz Audio と Field 状態の同期配信基盤"
+
+[lib]
+name = "floor_burst"
+path = "src/lib.rs"
+
+[[bin]]
+name = "floor-burst"
+path = "src/main.rs"
+
+[dependencies]
+club-unison = "2.4"
+club-kdl = "0.17"
+bytes = "1"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full", "test-util"] }
