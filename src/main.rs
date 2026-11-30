@@ -1,16 +1,16 @@
-//! floor-burst CLI — Feeder ──▶ Field Server ──▶ Mac / Vision Pro Native 3D Viewer (実機 CoreAudio + KDL ClubBlueprint 駆動)。
+//! floor-burst CLI — Feeder ──▶ Field Server ──▶ Mac / Vision Pro Native 3D Viewer (実機 CoreAudio + KDL ClubBlueprint 駆動 + 60fps MP4 録画)。
 //! Memory: `mem_1ChYqoEqzifLSKCqyQU1UG`, `mem_1ChYxxosvCqYLVQsM9dS2z`
 
 use std::f64::consts::PI;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command as ProcessCommand, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use floor_burst::audio::{AudioChunk, DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE, S24_MAX};
-use floor_burst::club::{CLUB_BLUEPRINT_SLOT, ClubBlueprint};
+use floor_burst::audio::{AudioChunk, DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE, S24_MAX, pack_s24le};
+use floor_burst::club::{CLUB_BLUEPRINT_SLOT, ClubBlueprint, evaluate_scene};
 use floor_burst::macos_audio::MachTimebase;
 use floor_burst::timeline::{Beats, MICROBEATS_PER_BEAT, Tempo, TimeUs, Timeline};
 use floor_burst::transport::{BurstFeeder, BurstServer, BurstViewer};
@@ -47,6 +47,9 @@ enum Command {
         /// 3D ウィンドウの描画スナップショットを PNG 保存するパス
         #[arg(long)]
         snapshot: Option<PathBuf>,
+        /// 24-bit/48kHz 音声と 60fps 3D ウィンドウ映像を完全同期した MP4 動画として録画・書き出すパス
+        #[arg(long)]
+        record: Option<PathBuf>,
     },
 }
 
@@ -64,6 +67,7 @@ async fn main() -> Result<()> {
         swap_club: None,
         window: false,
         snapshot: None,
+        record: None,
     }) {
         Command::Demo {
             bpm,
@@ -72,39 +76,122 @@ async fn main() -> Result<()> {
             swap_club,
             window,
             snapshot,
-        } => run_demo(bpm, beats, club, swap_club, window, snapshot).await?,
+            record,
+        } => run_demo(bpm, beats, club, swap_club, window, snapshot, record).await?,
     }
     Ok(())
 }
 
-/// 24-bit / 48kHz 4つ打ちクラブキック＋コードシンセ波形を生成する（1フレーム分の L/R サンプル）
-fn synthesize_club_frame_s24(beat_pos: f64, time_in_beat_sec: f64, beat_index: u32) -> (i32, i32) {
-    let kick_env = (-time_in_beat_sec * 14.0).exp();
-    let kick_freq = 48.0 + 82.0 * (-time_in_beat_sec * 35.0).exp();
-    let kick = (2.0 * PI * kick_freq * time_in_beat_sec).sin() * kick_env * 0.55;
+/// 24-bit / 48kHz 4つ打ちクラブキック＋オフビートハイハット＋アシッドアルペジオ＋ステレオコードシンセを生成する
+fn synthesize_club_frame_s24(
+    beat_pos: f64,
+    time_in_beat_sec: f64,
+    beat_index: u32,
+    total_beats: u32,
+) -> (i32, i32) {
+    // 1. 4-on-the-floor Kick drum: punchy pitch envelope 145Hz -> 46Hz
+    let kick_env = (-time_in_beat_sec * 13.5).exp();
+    let kick_freq = 46.0 + 99.0 * (-time_in_beat_sec * 38.0).exp();
+    let kick = (2.0 * PI * kick_freq * time_in_beat_sec).sin() * kick_env * 0.52;
 
-    let chord_freqs: [f64; 3] = if (beat_index % 4) < 2 {
-        [220.0, 261.63, 329.63] // Am triad
+    // 2. Crisp off-beat hi-hat on the "&" of each beat (beat_fract in 0.5..1.0)
+    let fract = beat_pos.fract();
+    let hat = if fract >= 0.5 {
+        let hat_t = (fract - 0.5) * 0.46875;
+        let hat_env = (-hat_t * 45.0).exp();
+        // Metallic multi-inharmonic FM shimmer
+        let m1 = (2.0 * PI * 3410.0 * time_in_beat_sec).sin();
+        let m2 = (2.0 * PI * 5870.0 * time_in_beat_sec + m1 * 2.3).sin();
+        let m3 = (2.0 * PI * 8190.0 * time_in_beat_sec + m2 * 1.9).sin();
+        m3 * hat_env * 0.14
     } else {
-        [293.66, 369.99, 440.0] // D major lift (Burst Drop!)
+        0.0
     };
-    let stab_env = (1.0 - (beat_pos.fract() * 0.85)).max(0.15);
+
+    // 3. 16th-note rolling bass / arpeggio
+    let step_16th = ((fract * 4.0).floor() as usize) % 4;
+    let step_fract = (fract * 4.0).fract();
+    let arp_env = (1.0 - step_fract * 0.75).max(0.1);
+    let second_half = beat_index >= (total_beats / 2).max(1);
+    let arp_notes = if !second_half {
+        [110.0, 130.81, 164.81, 220.0] // Am arp
+    } else {
+        [146.83, 185.00, 220.0, 293.66] // D major Arena burst arp!
+    };
+    let arp_freq = arp_notes[step_16th];
+    let arp = ((2.0 * PI * arp_freq * time_in_beat_sec).sin() * 1.6).tanh() * arp_env * 0.18;
+
+    // 4. Stereo detuned chord progression
+    let chord_freqs: [f64; 3] = match (second_half, beat_index % 4) {
+        (false, 0 | 1) => [220.0, 261.63, 329.63], // Am
+        (false, _) => [174.61, 220.0, 261.63],     // Fmaj
+        (true, 0 | 1) => [293.66, 369.99, 440.0],  // Dmaj (Arena Drop!)
+        (true, _) => [329.63, 415.30, 493.88],     // Emaj lift
+    };
+    let stab_env = (1.0 - (fract * 0.80)).max(0.20);
     let mut left_chord = 0.0;
     let mut right_chord = 0.0;
     for (i, &freq) in chord_freqs.iter().enumerate() {
-        let detune = 1.0 + (i as f64 - 1.0) * 0.0015;
+        let detune = 1.0 + (i as f64 - 1.0) * 0.002;
         left_chord += (2.0 * PI * freq * time_in_beat_sec).sin();
         right_chord += (2.0 * PI * (freq * detune) * time_in_beat_sec).sin();
     }
-    left_chord = (left_chord / 3.0) * stab_env * 0.30;
-    right_chord = (right_chord / 3.0) * stab_env * 0.30;
+    left_chord = (left_chord / 3.0) * stab_env * 0.25;
+    right_chord = (right_chord / 3.0) * stab_env * 0.25;
 
-    let left = ((kick + left_chord).clamp(-0.95, 0.95) * (S24_MAX as f64)) as i32;
-    let right = ((kick + right_chord).clamp(-0.95, 0.95) * (S24_MAX as f64)) as i32;
+    // Smooth fade-out at the very end of the final beat
+    let remaining_beats = (total_beats as f64) - beat_pos;
+    let master_fade = if remaining_beats < 0.25 {
+        (remaining_beats / 0.25).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+
+    let left = (((kick + arp + hat * 0.8 + left_chord) * master_fade).clamp(-0.95, 0.95)
+        * (S24_MAX as f64)) as i32;
+    let right = (((kick + arp + hat * 1.2 + right_chord) * master_fade).clamp(-0.95, 0.95)
+        * (S24_MAX as f64)) as i32;
     (left, right)
 }
 
-fn spawn_macos_3d_viewer(snapshot: Option<&PathBuf>) -> Result<(Child, ChildStdin)> {
+/// 24-bit / 48kHz signed little-endian stereo WAV ファイルを書き出す
+fn write_s24le_wav(
+    path: &Path,
+    interleaved_s24: &[i32],
+    sample_rate: u32,
+    channels: u8,
+) -> Result<()> {
+    let bytes_per_sample = 3_u32;
+    let data_bytes = (interleaved_s24.len() as u32) * bytes_per_sample;
+    let byte_rate = sample_rate * (channels as u32) * bytes_per_sample;
+    let block_align = (channels as u16) * (bytes_per_sample as u16);
+
+    let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    buf.extend_from_slice(b"WAVE");
+    buf.extend_from_slice(b"fmt ");
+    buf.extend_from_slice(&16_u32.to_le_bytes()); // PCM fmt chunk size
+    buf.extend_from_slice(&1_u16.to_le_bytes()); // AudioFormat = 1 (PCM)
+    buf.extend_from_slice(&(channels as u16).to_le_bytes());
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    buf.extend_from_slice(&byte_rate.to_le_bytes());
+    buf.extend_from_slice(&block_align.to_le_bytes());
+    buf.extend_from_slice(&24_u16.to_le_bytes()); // 24-bit
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_bytes.to_le_bytes());
+
+    for &sample in interleaved_s24 {
+        buf.extend_from_slice(&pack_s24le(sample));
+    }
+
+    std::fs::write(path, buf).with_context(|| format!("failed to write WAV: {}", path.display()))
+}
+
+fn spawn_macos_3d_viewer(
+    snapshot: Option<&PathBuf>,
+    record_frames_dir: Option<&Path>,
+) -> Result<(Child, ChildStdin)> {
     let swift_src = PathBuf::from("viewer-macos/FloorBurstViewer.swift");
     let bin_path = PathBuf::from("target/FloorBurstViewer");
 
@@ -141,6 +228,9 @@ fn spawn_macos_3d_viewer(snapshot: Option<&PathBuf>) -> Result<(Child, ChildStdi
     if let Some(snap) = snapshot {
         cmd.arg("--snapshot").arg(snap);
     }
+    if let Some(dir) = record_frames_dir {
+        cmd.arg("--record-frames-dir").arg(dir);
+    }
     cmd.stdin(Stdio::piped());
     let mut child = cmd.spawn().context("failed to spawn FloorBurstViewer")?;
     let stdin = child.stdin.take().context("failed to open viewer stdin")?;
@@ -154,14 +244,29 @@ async fn run_demo(
     swap_club_path: Option<PathBuf>,
     open_window: bool,
     snapshot: Option<PathBuf>,
+    record_mp4: Option<PathBuf>,
 ) -> Result<()> {
     let club_kdl = std::fs::read_to_string(&club_path)
         .with_context(|| format!("failed to read club KDL: {}", club_path.display()))?;
     let initial_club = ClubBlueprint::parse_kdl(&club_kdl)
         .with_context(|| format!("failed to parse club KDL: {}", club_path.display()))?;
 
-    let mut viewer_proc = if open_window || snapshot.is_some() {
-        Some(spawn_macos_3d_viewer(snapshot.as_ref())?)
+    let record_dir = if record_mp4.is_some() {
+        let dir = std::env::temp_dir().join(format!("floor-burst-rec-{}", std::process::id()));
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        std::fs::create_dir_all(&dir)?;
+        Some(dir)
+    } else {
+        None
+    };
+
+    let mut viewer_proc = if open_window || snapshot.is_some() || record_mp4.is_some() {
+        Some(spawn_macos_3d_viewer(
+            snapshot.as_ref(),
+            record_dir.as_deref(),
+        )?)
     } else {
         None
     };
@@ -182,7 +287,6 @@ async fn run_demo(
     );
 
     let feeder = BurstFeeder::connect(addr).await?;
-    // Feed initial `.club` blueprint into the field so any Viewer entering receives the club structure!
     feeder
         .feed_state(
             CLUB_BLUEPRINT_SLOT,
@@ -212,16 +316,18 @@ async fn run_demo(
         hw_output.output_latency_us()
     );
 
-    // Optional mid-performance club swap (proving field entities & clubs are dynamically replaceable!)
+    // Optional mid-performance club swap
+    let mut swapped_club_opt: Option<(TimeUs, ClubBlueprint)> = None;
     if let Some(second_path) = &swap_club_path {
         let second_kdl = std::fs::read_to_string(second_path)
             .with_context(|| format!("failed to read swap club KDL: {}", second_path.display()))?;
-        let _validated = ClubBlueprint::parse_kdl(&second_kdl)?;
+        let second_club = ClubBlueprint::parse_kdl(&second_kdl)?;
         let swap_beat = (total_beats / 2).max(1);
         let swap_time_us = timeline.from_beats(Beats((swap_beat as i64) * MICROBEATS_PER_BEAT));
         feeder
             .feed_state(CLUB_BLUEPRINT_SLOT, swap_time_us, json!(second_kdl))
             .await?;
+        swapped_club_opt = Some((swap_time_us, second_club));
     }
 
     // Schedule per-beat lighting, laser, floor, and camera cues on the common Timeline
@@ -280,6 +386,11 @@ async fn run_demo(
     let total_duration_us = (total_beats as i64) * timeline.tempo.micros_per_beat;
     let num_chunks = ((total_duration_us / 10_000) as u64).max(1);
     let frames_per_chunk = 480_usize;
+    let mut all_recorded_s24: Vec<i32> = if record_mp4.is_some() {
+        Vec::with_capacity((num_chunks as usize) * frames_per_chunk * 2)
+    } else {
+        Vec::new()
+    };
 
     for seq in 0..num_chunks {
         let chunk_begin_us = origin_us + (seq as i64) * 10_000;
@@ -292,9 +403,13 @@ async fn run_demo(
             let beat_idx = beat_pos.floor() as u32;
             let time_in_beat_sec =
                 (beat_pos.fract() * (timeline.tempo.micros_per_beat as f64)) / 1_000_000.0;
-            let (l, r) = synthesize_club_frame_s24(beat_pos, time_in_beat_sec, beat_idx);
+            let (l, r) =
+                synthesize_club_frame_s24(beat_pos, time_in_beat_sec, beat_idx, total_beats);
             pcm_s24.push(l);
             pcm_s24.push(r);
+        }
+        if record_mp4.is_some() {
+            all_recorded_s24.extend_from_slice(&pcm_s24);
         }
         let chunk = AudioChunk::from_s24_frames(
             seq,
@@ -307,47 +422,208 @@ async fn run_demo(
         feeder.feed_audio(&chunk).await?;
     }
 
-    // 60fps render & observation loop driven by CoreAudio playhead_time_us
-    let mut last_printed_rev = 0_u64;
-    let end_target_us = origin_us + total_duration_us;
-    let deadline =
-        std::time::Instant::now() + Duration::from_micros((total_duration_us as u64) + 900_000);
+    // If `--record` is enabled, we feed deterministic 60.0 fps scene frames to the 3D window while
+    // CoreAudio plays the live sound, so the recorded MP4 has zero dropped frames and exact audio sync!
+    if let (Some(mp4_path), Some(rec_dir)) = (&record_mp4, &record_dir) {
+        let wav_path = rec_dir.join("audio_24_48.wav");
+        write_s24le_wav(
+            &wav_path,
+            &all_recorded_s24,
+            DEFAULT_SAMPLE_RATE,
+            DEFAULT_CHANNELS,
+        )?;
 
-    while std::time::Instant::now() < deadline {
-        let scene_frame = viewer.evaluate_current_scene(&initial_club);
-        if let Some((_, ref mut stdin)) = viewer_proc
-            && let Ok(line) = serde_json::to_string(&scene_frame)
-        {
-            let _ = writeln!(stdin, "{line}");
-            let _ = stdin.flush();
-        }
+        let total_video_frames = ((total_duration_us as f64 / 1_000_000.0) * 60.0).round() as usize;
+        println!(
+            "🎥 Recording {total_video_frames} frames @ 60fps + 24-bit/48kHz audio -> {}",
+            mp4_path.display()
+        );
 
-        let state = viewer.sync_spatial_state();
-        if let Some(stage) = state.get("stage")
-            && stage.rev != last_printed_rev
-        {
-            last_printed_rev = stage.rev;
-            println!(
-                "🔊 [CoreAudio + 3D Club Sync] club='{}' (@{}) | beat {:.2} | cam='{}' | entities={} | stage={}",
-                scene_frame.club_name,
-                scene_frame.owner,
-                scene_frame.beat,
-                scene_frame.active_camera.id,
-                scene_frame.entities.len(),
-                stage.value
+        // Wait until Viewer has received all scheduled state updates
+        viewer
+            .wait_for_pending_state(Duration::from_secs(3))
+            .await?;
+
+        let mut last_logged_beat = u32::MAX;
+        for vf in 0..total_video_frames {
+            let frame_time_us = TimeUs(origin_us + ((vf as i64) * 1_000_000) / 60);
+            let beats = timeline.to_beats(frame_time_us);
+            let beat_idx =
+                ((beats.0 / MICROBEATS_PER_BEAT).max(0) as u32).min(total_beats.saturating_sub(1));
+            let (stage_col, laser_col, floor_col, cam_rig, inten, rot_y) =
+                beat_cues[(beat_idx as usize) % beat_cues.len()];
+
+            let active_club = match &swapped_club_opt {
+                Some((swap_t, club2)) if frame_time_us >= *swap_t => club2,
+                _ => &initial_club,
+            };
+
+            let mut frame_slots = std::collections::BTreeMap::new();
+            frame_slots.insert(
+                "stage".to_string(),
+                floor_burst::state::TimedSlotValue {
+                    rev: (beat_idx + 1) as u64,
+                    at_time_us: frame_time_us,
+                    at_beats: beats,
+                    value: json!({
+                        "beat": beat_idx + 1,
+                        "color": stage_col,
+                        "intensity": inten,
+                        "rot_y": rot_y + (beat_idx as f64) * 15.0,
+                        "pulse": 1.0,
+                    }),
+                },
             );
-        }
-        if scene_frame.playhead_time_us >= end_target_us {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(16)).await;
-    }
+            frame_slots.insert(
+                "laser".to_string(),
+                floor_burst::state::TimedSlotValue {
+                    rev: (beat_idx + 1) as u64,
+                    at_time_us: frame_time_us,
+                    at_beats: beats,
+                    value: json!({
+                        "color": laser_col,
+                        "intensity": inten * 1.1,
+                        "pulse": 0.8,
+                    }),
+                },
+            );
+            frame_slots.insert(
+                "floor".to_string(),
+                floor_burst::state::TimedSlotValue {
+                    rev: (beat_idx + 1) as u64,
+                    at_time_us: frame_time_us,
+                    at_beats: beats,
+                    value: json!({
+                        "color": floor_col,
+                        "intensity": inten * 0.7,
+                    }),
+                },
+            );
+            frame_slots.insert(
+                "camera".to_string(),
+                floor_burst::state::TimedSlotValue {
+                    rev: (beat_idx + 1) as u64,
+                    at_time_us: frame_time_us,
+                    at_beats: beats,
+                    value: json!({ "rig": cam_rig }),
+                },
+            );
 
-    if let Some((mut child, mut stdin)) = viewer_proc {
-        let _ = writeln!(stdin, "QUIT");
-        let _ = stdin.flush();
-        drop(stdin);
-        let _ = child.wait();
+            let scene_frame = evaluate_scene(active_club, &timeline, frame_time_us, &frame_slots);
+            if let Some((_, ref mut stdin)) = viewer_proc
+                && let Ok(line) = serde_json::to_string(&scene_frame)
+            {
+                let _ = writeln!(stdin, "{line}");
+                let _ = stdin.flush();
+            }
+
+            if beat_idx != last_logged_beat {
+                last_logged_beat = beat_idx;
+                println!(
+                    "🔊 [CoreAudio + 3D Recording] club='{}' (@{}) | beat {:.2} | cam='{}' | entities={}",
+                    scene_frame.club_name,
+                    scene_frame.owner,
+                    scene_frame.beat + 1.0,
+                    scene_frame.active_camera.id,
+                    scene_frame.entities.len()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(16)).await;
+        }
+
+        if let Some((mut child, mut stdin)) = viewer_proc.take() {
+            let _ = writeln!(stdin, "QUIT");
+            let _ = stdin.flush();
+            drop(stdin);
+            let _ = child.wait();
+        }
+
+        // Encode 60fps H.264 MP4 + 320kbps AAC stereo audio from 24-bit/48kHz WAV via ffmpeg
+        let frame_pattern = rec_dir.join("frame_%05d.png");
+        let status = ProcessCommand::new("ffmpeg")
+            .args([
+                "-y",
+                "-framerate",
+                "60",
+                "-i",
+                frame_pattern.to_str().unwrap(),
+                "-i",
+                wav_path.to_str().unwrap(),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "fast",
+                "-crf",
+                "16",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "320k",
+                "-ar",
+                "48000",
+                "-shortest",
+                "-movflags",
+                "+faststart",
+                mp4_path.to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .context("failed to run ffmpeg to encode MP4")?;
+
+        let _ = std::fs::remove_dir_all(rec_dir);
+        if !status.success() {
+            bail!("ffmpeg failed to encode {}", mp4_path.display());
+        }
+        println!(
+            "✅ Recorded synchronized 60fps MP4 video: {}",
+            mp4_path.display()
+        );
+    } else {
+        // Real-time 60fps render & observation loop driven by CoreAudio playhead_time_us
+        let mut last_printed_rev = 0_u64;
+        let end_target_us = origin_us + total_duration_us;
+        let deadline =
+            std::time::Instant::now() + Duration::from_micros((total_duration_us as u64) + 900_000);
+
+        while std::time::Instant::now() < deadline {
+            let scene_frame = viewer.evaluate_current_scene(&initial_club);
+            if let Some((_, ref mut stdin)) = viewer_proc
+                && let Ok(line) = serde_json::to_string(&scene_frame)
+            {
+                let _ = writeln!(stdin, "{line}");
+                let _ = stdin.flush();
+            }
+
+            let state = viewer.sync_spatial_state();
+            if let Some(stage) = state.get("stage")
+                && stage.rev != last_printed_rev
+            {
+                last_printed_rev = stage.rev;
+                println!(
+                    "🔊 [CoreAudio + 3D Club Sync] club='{}' (@{}) | beat {:.2} | cam='{}' | entities={} | stage={}",
+                    scene_frame.club_name,
+                    scene_frame.owner,
+                    scene_frame.beat,
+                    scene_frame.active_camera.id,
+                    scene_frame.entities.len(),
+                    stage.value
+                );
+            }
+            if scene_frame.playhead_time_us >= end_target_us {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(16)).await;
+        }
+
+        if let Some((mut child, mut stdin)) = viewer_proc {
+            let _ = writeln!(stdin, "QUIT");
+            let _ = stdin.flush();
+            drop(stdin);
+            let _ = child.wait();
+        }
     }
 
     hw_output.stop();

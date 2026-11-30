@@ -77,10 +77,12 @@ final class ViewerController: NSObject {
     var assetCache: [String: SCNGeometry] = [:]
     var snapshotPath: String?
     var snapshotTaken: Bool = false
+    var framesDir: String?
     var framesReceived: Int = 0
 
-    init(snapshotPath: String?) {
+    init(snapshotPath: String?, framesDir: String?) {
         self.snapshotPath = snapshotPath
+        self.framesDir = framesDir
         let rect = NSRect(x: 120, y: 120, width: 1120, height: 720)
         window = NSWindow(
             contentRect: rect,
@@ -304,16 +306,68 @@ final class ViewerController: NSObject {
             }
         }
 
-        // Capture snapshot if requested once we're mid-performance
-        if let snapPath = snapshotPath, !snapshotTaken, framesReceived >= 15 {
-            snapshotTaken = true
-            let image = scnView.snapshot()
-            if let tiff = image.tiffRepresentation,
-               let rep = NSBitmapImageRep(data: tiff),
-               let png = rep.representation(using: .png, properties: [:]) {
-                try? png.write(to: URL(fileURLWithPath: snapPath))
+        // Capture snapshot or video frame with burned-in HUD banner
+        let needSnapshot = (snapshotPath != nil && !snapshotTaken && framesReceived >= 15)
+        let needVideoFrame = (framesDir != nil)
+        if needSnapshot || needVideoFrame {
+            if let png = renderSnapshotWithHUD(frame: frame) {
+                if needSnapshot, let snapPath = snapshotPath {
+                    snapshotTaken = true
+                    try? png.write(to: URL(fileURLWithPath: snapPath))
+                }
+                if needVideoFrame, let dir = framesDir {
+                    let fileURL = URL(fileURLWithPath: dir)
+                        .appendingPathComponent(String(format: "frame_%05d.png", framesReceived))
+                    try? png.write(to: fileURL)
+                }
             }
         }
+    }
+
+    func renderSnapshotWithHUD(frame: EvaluatedSceneFrame) -> Data? {
+        let snap = scnView.snapshot()
+        let targetSize = NSSize(width: 1120, height: 720)
+        let composed = NSImage(size: targetSize)
+        composed.lockFocus()
+        snap.draw(
+            in: NSRect(origin: .zero, size: targetSize),
+            from: NSRect(origin: .zero, size: snap.size),
+            operation: .copy,
+            fraction: 1.0
+        )
+
+        // Sleek translucent HUD bar at top
+        let hudRect = NSRect(x: 20, y: targetSize.height - 54, width: targetSize.width - 40, height: 36)
+        NSColor(calibratedRed: 0.03, green: 0.05, blue: 0.13, alpha: 0.84).setFill()
+        let path = NSBezierPath(roundedRect: hudRect, xRadius: 6, yRadius: 6)
+        path.fill()
+
+        let borderColor = colorFromHex(frame.entities.first?.color ?? "#00d4ff")
+        borderColor.withAlphaComponent(0.7).setStroke()
+        path.lineWidth = 1.5
+        path.stroke()
+
+        let hudText = String(
+            format: "FLOOR-BURST  |  CLUB: %@ (@%@)  |  BEAT: %5.2f  |  CAM: %@  |  24-bit / 48kHz CoreAudio Sync",
+            frame.club_name,
+            frame.owner,
+            frame.beat + 1.0,
+            frame.active_camera.id
+        )
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 13.5, weight: .bold),
+            .foregroundColor: NSColor(calibratedRed: 0.92, green: 0.97, blue: 1.0, alpha: 1.0)
+        ]
+        let textRect = NSRect(x: 34, y: targetSize.height - 46, width: targetSize.width - 68, height: 22)
+        (hudText as NSString).draw(in: textRect, withAttributes: attrs)
+
+        composed.unlockFocus()
+
+        guard let tiff = composed.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff) else {
+            return nil
+        }
+        return rep.representation(using: .png, properties: [:])
     }
 }
 
@@ -321,12 +375,16 @@ let app = NSApplication.shared
 app.setActivationPolicy(.regular)
 
 var snapshotArg: String? = nil
+var framesDirArg: String? = nil
 let args = CommandLine.arguments
 if let idx = args.firstIndex(of: "--snapshot"), idx + 1 < args.count {
     snapshotArg = args[idx + 1]
 }
+if let idx = args.firstIndex(of: "--record-frames-dir"), idx + 1 < args.count {
+    framesDirArg = args[idx + 1]
+}
 
-let controller = ViewerController(snapshotPath: snapshotArg)
+let controller = ViewerController(snapshotPath: snapshotArg, framesDir: framesDirArg)
 let decoder = JSONDecoder()
 
 // Read EvaluatedSceneFrame JSON lines from stdin on a background queue
