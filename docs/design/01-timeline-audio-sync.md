@@ -125,3 +125,4 @@ Mac / Vision Pro の CoreAudio レンダーコールバックでは、以下の�
 
 - 2026-11-30: 初版 Draft 作成。
 - 2026-11-30: トランスポート信頼度分離（音と空間演出 = Reliable Stream、フロアの人の位置同期 = Unreliable Datagram）と「視覚はごまかせても音はごまかせない」原則を追記。
+- 2026-11-30: `AudioToolbox.framework` の DefaultOutput AudioUnit を直結した `MacCoreAudioOutput`（`AudioTimeStamp.mHostTime` + `kAudioUnitProperty_Latency` 実機コールバック駆動）とプリロール無音待機を実装。

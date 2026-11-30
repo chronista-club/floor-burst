@@ -126,3 +126,97 @@ async fn e2e_feeder_server_viewer_synchronizes_24_48_audio_and_timed_field_state
     viewer.close().await;
     server.shutdown().await;
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn e2e_quic_to_real_macos_coreaudio_hardware_callback_synchronizes_state() {
+    use floor_burst::macos_audio::MachTimebase;
+
+    let tb = MachTimebase::system();
+    let origin_us = tb.now_micros() + 30_000;
+    let initial_timeline = Timeline {
+        tempo: Tempo::from_bpm(128.0),
+        beat_origin: Beats(0),
+        time_origin_us: TimeUs(origin_us),
+    };
+
+    let server = BurstServer::start("127.0.0.1:0", initial_timeline)
+        .await
+        .expect("server should start");
+    let addr = server.local_addr();
+
+    let feeder = BurstFeeder::connect(addr)
+        .await
+        .expect("feeder should connect");
+    feeder
+        .feed_state("stage", TimeUs(origin_us - 30_000), json!("pre-drop"))
+        .await
+        .expect("initial state");
+
+    let viewer = BurstViewer::join(addr, 20_000)
+        .await
+        .expect("viewer should join");
+
+    // Schedule state change at origin_us + 20ms and feed 15 chunks (150ms) of 24/48 audio
+    let drop_time_us = TimeUs(origin_us + 20_000);
+    feeder
+        .feed_state("stage", drop_time_us, json!("live-drop-active"))
+        .await
+        .expect("drop state");
+
+    let quiet_frame = vec![40_000_i32; 480 * 2];
+    for seq in 0..15_u64 {
+        let t_us = TimeUs(origin_us + (seq as i64) * 10_000);
+        let chunk = AudioChunk::from_s24_frames(
+            seq,
+            t_us,
+            initial_timeline.to_beats(t_us),
+            DEFAULT_SAMPLE_RATE,
+            DEFAULT_CHANNELS,
+            &quiet_frame,
+        );
+        feeder.feed_audio(&chunk).await.expect("feed audio");
+    }
+
+    viewer
+        .wait_for_audio_chunks(15, Duration::from_secs(3))
+        .await
+        .expect("receive audio chunks");
+    viewer
+        .wait_for_pending_state(Duration::from_secs(3))
+        .await
+        .expect("receive pending state");
+
+    // Start real macOS CoreAudio output unit on Viewer
+    let hw_out = viewer
+        .start_coreaudio_output()
+        .expect("start real CoreAudio output");
+
+    // Wait up to 500ms for real CoreAudio hardware thread to play past drop_time_us
+    let start = std::time::Instant::now();
+    let mut synced_drop = false;
+    while start.elapsed() < Duration::from_millis(500) {
+        let state = viewer.sync_spatial_state();
+        if state.get("stage").map(|v| &v.value) == Some(&json!("live-drop-active"))
+            && hw_out.rendered_frames_total() > 0
+        {
+            synced_drop = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(
+        synced_drop,
+        "expected real CoreAudio callback to render frames (got {}) and advance playhead ({:?}) past drop_time_us ({:?})",
+        hw_out.rendered_frames_total(),
+        viewer.playhead_time_us(),
+        drop_time_us
+    );
+
+    hw_out.stop();
+    feeder.close().await;
+    viewer.close().await;
+    server.shutdown().await;
+}
+

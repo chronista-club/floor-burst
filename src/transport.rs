@@ -27,6 +27,7 @@ use unison::network::{
 use unison::sync::{FEED_PATIENCE, FeedAcceptor};
 
 use crate::audio::{AudioChunk, DEFAULT_SAMPLE_RATE};
+use crate::macos_audio::MacCoreAudioOutput;
 use crate::queue::RetainingQueue;
 use crate::renderer::AudioRenderer;
 use crate::state::{TimedSlotUpdate, TimedSlotValue, TimedStateBuffer};
@@ -353,6 +354,7 @@ pub struct BurstViewer {
     state_received_count: Arc<AtomicUsize>,
     state_notify: Arc<Notify>,
     playhead_time_us: Arc<AtomicI64>,
+    latency_offset_us: i64,
     renderer: AudioRenderer,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -441,6 +443,7 @@ impl BurstViewer {
             state_received_count,
             state_notify,
             playhead_time_us,
+            latency_offset_us,
             renderer,
             tasks: vec![state_task, audio_task],
         })
@@ -480,6 +483,18 @@ impl BurstViewer {
             output_latency_us,
             out_interleaved_stereo,
         )
+    }
+
+    /// Mac 実機の CoreAudio DefaultOutput AudioUnit を起動し、
+    /// QUIC Audio Lane から到着する 24-bit/48kHz チャンクを実時間出力しつつ `playhead_time_us` を進める。
+    pub fn start_coreaudio_output(&self) -> Result<MacCoreAudioOutput> {
+        let hw_renderer = AudioRenderer::new(
+            GhostXForm::default(),
+            self.latency_offset_us,
+            DEFAULT_SAMPLE_RATE,
+            self.playhead_time_us.clone(),
+        );
+        MacCoreAudioOutput::start(self.audio_queue.clone(), hw_renderer)
     }
 
     /// CoreAudio が公開した最新の `playhead_time_us` に達した空間状態をすべて反映して取得する。

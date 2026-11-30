@@ -71,7 +71,7 @@ impl AudioRenderer {
         out_interleaved_stereo: &mut [f32],
     ) -> usize {
         let out_frames = out_interleaved_stereo.len() / 2;
-        let (target_begin, _target_end) = compute_target_window(
+        let (target_begin, target_end) = compute_target_window(
             m_host_time_us,
             output_latency_us,
             &self.xform,
@@ -93,6 +93,15 @@ impl AudioRenderer {
                 self.read_frame_cursor = (self.read_frame_cursor - removed_frames).max(0.0);
             } else {
                 break;
+            }
+        }
+
+        // If the earliest retained chunk is still in the future relative to target_end (pre-roll),
+        // output silence and keep the chunk retained until playhead reaches its begin_time_us.
+        if let Some(first) = queue.retained_chunk(0) {
+            if first.begin_time_us >= target_end {
+                out_interleaved_stereo.fill(0.0);
+                return 0;
             }
         }
 
@@ -232,5 +241,44 @@ mod tests {
         // First chunk of 4 frames should now be automatically released!
         assert_eq!(q.retained_count(), 1);
         assert_eq!(q.retained_chunk(0).unwrap().seq, 1);
+    }
+
+    #[test]
+    fn renderer_outputs_preroll_silence_before_chunk_begin_time_then_starts_on_time() {
+        let q = RetainingQueue::new(8);
+        let chunk0 = AudioChunk::from_s24_frames(
+            0,
+            TimeUs(1_000_000),
+            Beats(2_000_000),
+            DEFAULT_SAMPLE_RATE,
+            DEFAULT_CHANNELS,
+            &[
+                400_000, -400_000, 400_000, -400_000, 400_000, -400_000, 400_000, -400_000,
+            ],
+        );
+        assert!(q.push_chunk(chunk0));
+
+        let playhead = Arc::new(AtomicI64::new(0));
+        let mut renderer = AudioRenderer::new(
+            GhostXForm::default(),
+            50_000,
+            DEFAULT_SAMPLE_RATE,
+            playhead,
+        );
+
+        // Callback #1: target_begin = 980_000 us (20ms before chunk0.begin_time_us = 1_000_000)
+        // Must output silence (0 frames from chunk0) and NOT consume chunk0!
+        let mut out = [1.0_f32; 8];
+        let rendered_early = renderer.render_callback(&q, 1_020_000, 10_000, &mut out);
+        assert_eq!(rendered_early, 0);
+        assert_eq!(renderer.playhead_time_us(), TimeUs(980_000));
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert_eq!(q.retained_count(), 1);
+
+        // Callback #2: target_begin = 1_000_000 us -> now chunk0 plays!
+        let rendered_on_time = renderer.render_callback(&q, 1_040_000, 10_000, &mut out);
+        assert_eq!(rendered_on_time, 4);
+        assert_eq!(renderer.playhead_time_us(), TimeUs(1_000_000));
+        assert!((out[0] - s24_to_f32(400_000)).abs() < 1e-6);
     }
 }
