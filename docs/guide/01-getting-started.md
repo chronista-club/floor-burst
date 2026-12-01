@@ -5,12 +5,12 @@
 
 ## 1. テストの実行
 
-同期コア（`Timeline`、`GhostXForm`、`AudioChunk` 24/48 PCM、4 atomic `RetainingQueue`、4点 Catmull-Rom 補間レンダラ、`TimedStateBuffer`）および QUIC Reliable 2 レーン＋実機 CoreAudio AudioUnit の結合テストを実行します：
+同期コア（`Timeline`、`GhostXForm`、`AudioChunk` 24/48 PCM、4 atomic `RetainingQueue`、4点 Catmull-Rom 補間レンダラ、`TimedStateBuffer`）および QUIC Reliable 2 レーン＋Presence Datagram＋実機 CoreAudio AudioUnit の結合テストを実行します：
 
 ```bash
 cargo test
 swiftc -typecheck viewer-macos/FloorBurstViewer.swift
-# ウィンドウ終了ポリシーの契約テスト（GUI は開かない）
+# ウィンドウ終了・キー入力・カメラ切替の契約テスト（GUI は開かない）
 swiftc -D VIEWER_LIFECYCLE_TESTS viewer-macos/FloorBurstViewer.swift -o /tmp/floor-burst-lifecycle-tests
 /tmp/floor-burst-lifecycle-tests
 ```
@@ -82,13 +82,13 @@ WAV は PCM16/24/32 または IEEE float32、mono/stereo に対応します。PC
 ターミナル C — 観客が途中入場。既定は CoreAudio 出力です。
 
 ```bash
-./target/debug/floor-burst view --connect 127.0.0.1:7880 --window --latency-ms 40
+./target/debug/floor-burst view --connect 127.0.0.1:7880 --window --latency-ms 40 --name mako
 ```
 
 ターミナル D（必要なだけ追加）— 音を重ねず、同じ空間を別 Viewer で確認。
 
 ```bash
-./target/debug/floor-burst view --connect 127.0.0.1:7880 --window --mute
+./target/debug/floor-burst view --connect 127.0.0.1:7880 --window --mute --name friend
 # ウィンドウ・音声デバイスを開かず、10 秒間ログを確認
 ./target/debug/floor-burst view --mute --duration-secs 10
 ```
@@ -96,6 +96,28 @@ WAV は PCM16/24/32 または IEEE float32、mono/stereo に対応します。PC
 `.club` が未設定なら `--club` の KDL（既定 underground-floor）が使われます。
 mute も音声キューを消費し、ホスト時刻 - latency の再生ヘッドで空間を評価します。
 Server が継続している間は、Viewer の再入場・Feeder の次の演奏が可能です。演者は一度に一人を想定しています。
+
+### 名前・移動・視点
+
+`--name` を省くと `guest-0001` のような名前が割り当てられます。表示名は32文字までで、制御文字は除去します。現在の入室は Guest。Creo ID の認証は将来の拡張です。
+
+各 Viewer のウィンドウをクリックして操作します。
+
+| キー | 操作 |
+|---|---|
+| W / ↑ | ステージ方向（-Z）へ移動 |
+| S / ↓ | 後ろ（+Z）へ移動 |
+| A / ←、D / → | 左右（-X / +X）へ移動 |
+| C | Stage Camera ⇄ Follow Self |
+
+斜め移動の速さは一定で、床の X/Z ±20 の範囲で動きます。移動方向にアバターが滑らかに向きます。フォロー視点でもキーは同じワールド座標方向です。
+HUD の `[Stage | Press C]` / `[Follow | Press C]` が現在のモードです。既定の Stage Camera では Club の wide / orbit / drop-closeup がそのまま動きます。
+ウィンドウのフォーカスを外すと押下状態を解除します。復帰後はもう一度キーを押してください。
+
+`demo` / `demo --record` は `demo-xxxx` という3体のサンプル観客を表示します。実際の複数人同期と操作の確認には上記の `server` / `view --name` を使ってください。
+
+名前ラベルの付いた正四面体がビートに合わせてホバーします。移動は低遅延の Datagram（欠落を許す）を補間し、停止位置も定期再送します。入退室の一覧は Reliable Stream で更新するので、退室した人は削除されます。
+音声が止まっていても入退室・移動は反映されます。ネットワーク断の検知は QUIC の切断通知に従うため、ケーブル断のような無通知の切断では検知まで時間がかかります。
 
 ### 同期の範囲と困ったとき
 
@@ -110,3 +132,5 @@ Server が継続している間は、Viewer の再入場・Feeder の次の演�
 ## Status log
 
 - 2026-12-01: server / feed / view、複数 Viewer、WAV と実時間ペーシングの手順を追加。
+
+- 2026-12-01: 名前付き複数 Diver、WASD/矢印、C 切替、Presence の同期範囲を追記。

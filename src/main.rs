@@ -86,6 +86,9 @@ struct FeedArgs {
 
 #[derive(Args)]
 struct ViewArgs {
+    /// フロアに表示する Guest 名（省略時 guest-xxxx）
+    #[arg(long)]
+    name: Option<String>,
     #[arg(long, default_value = "127.0.0.1:7880")]
     connect: SocketAddr,
     #[arg(long, default_value = "clubs/underground-floor.kdl")]
@@ -326,7 +329,8 @@ fn send_viewer_line(output: &mut impl Write, line: &str) -> std::io::Result<bool
 
 async fn run_view(args: ViewArgs) -> Result<()> {
     let fallback = ClubBlueprint::parse_kdl(&read_club(&args.club)?)?;
-    let mut viewer = BurstViewer::join(args.connect, args.latency_ms as i64 * 1000).await?;
+    let mut viewer =
+        BurstViewer::join_as(args.connect, args.latency_ms as i64 * 1000, args.name).await?;
     let result = async {
         let hw = if args.mute {
             None
@@ -365,6 +369,14 @@ async fn run_view(args: ViewArgs) -> Result<()> {
                     if window.child.try_wait()?.is_some() {
                         break;
                     }
+                    let pose = if window.pose_rx.has_changed().unwrap_or(false) {
+                        window.pose_rx.borrow_and_update().clone()
+                    } else {
+                        None
+                    };
+                    if let Some(WindowInput::Move { pos, yaw_deg }) = pose {
+                        viewer.send_pose(pos, yaw_deg).await?;
+                    }
                     if !send_viewer_line(&mut window.stdin, &serde_json::to_string(&frame)?)? {
                         break;
                     }
@@ -395,15 +407,49 @@ async fn run_view(args: ViewArgs) -> Result<()> {
     result
 }
 
+#[derive(Clone, Debug, serde::Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum WindowInput {
+    Move { pos: [f32; 3], yaw_deg: f32 },
+}
+
+fn read_window_poses(
+    reader: impl std::io::BufRead,
+    tx: tokio::sync::watch::Sender<Option<WindowInput>>,
+) {
+    for line in reader.lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        if let Ok(input @ WindowInput::Move { pos, yaw_deg }) =
+            serde_json::from_str::<WindowInput>(&line)
+            && floor_burst::presence::valid_pose(pos, yaw_deg)
+        {
+            tx.send_replace(Some(input));
+        }
+    }
+}
+
 struct LiveWindow {
     child: Child,
     stdin: ChildStdin,
+    pose_rx: tokio::sync::watch::Receiver<Option<WindowInput>>,
+    reader: Option<std::thread::JoinHandle<()>>,
 }
 
 impl LiveWindow {
     fn spawn() -> Result<Self> {
-        let (child, stdin) = spawn_macos_3d_viewer(None, None)?;
-        Ok(Self { child, stdin })
+        let (mut child, stdin) = spawn_macos_3d_viewer(None, None, true)?;
+        let stdout = child.stdout.take().context("viewer stdout pipe missing")?;
+        let (tx, pose_rx) = tokio::sync::watch::channel(None);
+        let reader =
+            std::thread::spawn(move || read_window_poses(std::io::BufReader::new(stdout), tx));
+        Ok(Self {
+            child,
+            stdin,
+            pose_rx,
+            reader: Some(reader),
+        })
     }
 }
 
@@ -414,12 +460,18 @@ impl Drop for LiveWindow {
         // Bound cleanup even if the native renderer is no longer reading stdin.
         for _ in 0..20 {
             if self.child.try_wait().ok().flatten().is_some() {
+                if let Some(reader) = self.reader.take() {
+                    let _ = reader.join();
+                }
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
     }
 }
 
@@ -530,6 +582,7 @@ fn synthesize_club_frame_s24(
 fn spawn_macos_3d_viewer(
     snapshot: Option<&PathBuf>,
     record_frames_dir: Option<&Path>,
+    live_input: bool,
 ) -> Result<(Child, ChildStdin)> {
     let swift_src = PathBuf::from("viewer-macos/FloorBurstViewer.swift");
     let bin_path = PathBuf::from("target/FloorBurstViewer");
@@ -571,9 +624,42 @@ fn spawn_macos_3d_viewer(
         cmd.arg("--record-frames-dir").arg(dir);
     }
     cmd.stdin(Stdio::piped());
+    cmd.stdout(if live_input {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
     let mut child = cmd.spawn().context("failed to spawn FloorBurstViewer")?;
-    let stdin = child.stdin.take().context("failed to open viewer stdin")?;
+    let mut stdin = child.stdin.take().context("failed to open viewer stdin")?;
+    let mesh = json!({"kind":"avatar_mesh", "mesh":floor_burst::avatar::rounded_tetrahedron()});
+    if let Err(error) = writeln!(stdin, "{mesh}").and_then(|()| stdin.flush()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error.into());
+    }
     Ok((child, stdin))
+}
+
+// Explicit demo fixtures, not network participants. Recording and live demo
+// use the same evaluated avatars as the interactive viewer.
+fn demo_divers() -> Vec<floor_burst::presence::EvaluatedDiver> {
+    [
+        (-1.5, 3.0, "#36d6ff"),
+        (0.0, 3.5, "#ff73c6"),
+        (1.5, 3.0, "#a4ff83"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (x, z, color))| floor_burst::presence::EvaluatedDiver {
+        diver_id: i as u64 + 1,
+        display_name: format!("demo-{:04}", i + 1),
+        identity_kind: "guest".into(),
+        pos: [x, 0., z],
+        yaw_deg: 0.,
+        color: color.into(),
+        is_self: i == 0,
+    })
+    .collect()
 }
 
 async fn run_demo(
@@ -605,6 +691,7 @@ async fn run_demo(
         Some(spawn_macos_3d_viewer(
             snapshot.as_ref(),
             record_dir.as_deref(),
+            false,
         )?)
     } else {
         None
@@ -848,7 +935,9 @@ async fn run_demo(
                 },
             );
 
-            let scene_frame = evaluate_scene(active_club, &timeline, frame_time_us, &frame_slots);
+            let mut scene_frame =
+                evaluate_scene(active_club, &timeline, frame_time_us, &frame_slots);
+            scene_frame.divers = demo_divers();
             if let Some((_, ref mut stdin)) = viewer_proc
                 && let Ok(line) = serde_json::to_string(&scene_frame)
             {
@@ -928,7 +1017,8 @@ async fn run_demo(
             std::time::Instant::now() + Duration::from_micros((total_duration_us as u64) + 900_000);
 
         while std::time::Instant::now() < deadline {
-            let scene_frame = viewer.evaluate_current_scene(&initial_club);
+            let mut scene_frame = viewer.evaluate_current_scene(&initial_club);
+            scene_frame.divers = demo_divers();
             if let Some((_, ref mut stdin)) = viewer_proc
                 && let Ok(line) = serde_json::to_string(&scene_frame)
             {
@@ -976,6 +1066,45 @@ async fn run_demo(
 mod tests {
     use super::*;
     use std::io::BufWriter;
+
+    #[test]
+    fn recorded_demo_has_a_small_floor_crowd_and_one_follow_target() {
+        let divers = demo_divers();
+        assert_eq!(divers.len(), 3);
+        assert_eq!(divers.iter().filter(|d| d.is_self).count(), 1);
+        for (i, d) in divers.iter().enumerate() {
+            assert!(!d.display_name.is_empty());
+            assert!(floor_burst::presence::valid_pose(
+                d.pos.map(|v| v as f32),
+                d.yaw_deg as f32
+            ));
+            for other in &divers[i + 1..] {
+                assert_ne!(d.diver_id, other.diver_id);
+                assert_ne!(d.pos, other.pos);
+            }
+        }
+    }
+
+    // Memory: mem_1Chabj6D7EXF5maDguFD2U
+    #[test]
+    fn native_stdout_keeps_latest_valid_pose_and_ignores_noise() {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let input = concat!(
+            "renderer diagnostic\n",
+            "{\"kind\":\"move\",\"pos\":[0,0,3],\"yaw_deg\":0}\n",
+            "{\"kind\":\"move\",\"pos\":[2,0,4],\"yaw_deg\":90}\n",
+            "{\"kind\":\"move\",\"pos\":[200,0,4],\"yaw_deg\":90}\n",
+            "{\"kind\":\"other\",\"pos\":[9,0,4],\"yaw_deg\":90}\n",
+        );
+        read_window_poses(std::io::Cursor::new(input), tx);
+        assert_eq!(
+            *rx.borrow(),
+            Some(WindowInput::Move {
+                pos: [2., 0., 4.],
+                yaw_deg: 90.
+            })
+        );
+    }
 
     // Memory: mem_1ChaRYA6npD2rGb3zUmGsi
     #[test]

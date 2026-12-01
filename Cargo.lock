@@ -511,6 +511,7 @@ dependencies = [
  "clap",
  "club-kdl",
  "club-unison",
+ "getrandom 0.4.3",
  "serde",
  "serde_json",
  "thiserror",

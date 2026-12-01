@@ -18,6 +18,7 @@ path = "src/main.rs"
 club-unison = "2.4"
 club-kdl = "0.17"
 bytes = "1"
+getrandom = "0.4"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

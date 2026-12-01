@@ -1,4 +1,4 @@
-//! QUIC Reliable 2-Lane Transport (State Lane + Audio Lane).
+//! QUIC transport: reliable State/Audio streams and unreliable Presence datagrams.
 //!
 //! - **State Lane (`burst.state.feed`)**: Reliable QUIC Stream。途中入場（Late Join）時に最新スナップショットを即渡し、
 //!   その後の空間状態変動を `TimedSlotUpdate (rev, at_time_us, at_beats, value)` で確実に届ける。
@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock as SyncRwLock};
 use std::time::Duration;
 
@@ -18,6 +18,8 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, broadcast, watch};
 use tokio::task::JoinHandle;
+use unison::codec::JsonCodec;
+use unison::network::DatagramChannel;
 use unison::network::context::ConnectionContext;
 use unison::network::server::ServerHandle;
 use unison::network::stream::TypedFrame;
@@ -29,6 +31,10 @@ use unison::sync::{FEED_PATIENCE, FeedAcceptor};
 use crate::audio::{AudioChunk, DEFAULT_SAMPLE_RATE};
 use crate::club::{CLUB_BLUEPRINT_SLOT, ClubBlueprint, EvaluatedSceneFrame, evaluate_scene};
 use crate::macos_audio::MacCoreAudioOutput;
+use crate::presence::{
+    DiverSnapshot, JoinRequest, PresenceBroadcast, PresenceMoveDatagram, PresenceRegistry,
+    PresenceRoster, ViewerPresence, valid_pose,
+};
 use crate::queue::RetainingQueue;
 use crate::renderer::AudioRenderer;
 use crate::state::{TimedSlotUpdate, TimedSlotValue, TimedStateBuffer};
@@ -38,6 +44,8 @@ pub const FLOOR_BURST_KDL: &str = include_str!("../schemas/floor_burst.kdl");
 pub const PROTOCOL_NAME: &str = "floor-burst";
 pub const NAMESPACE: &str = "club.chronista.floor_burst";
 
+pub const PRESENCE_DATAGRAM_CHANNEL: &str = "burst.presence.dg";
+pub const PRESENCE_CHANNEL_ID: u64 = 1;
 pub const CONTROL_CHANNEL: &str = "burst.control";
 pub const AUDIO_INGEST_CHANNEL: &str = "burst.audio.ingest";
 pub const STATE_FEED_CHANNEL: &str = "burst.state.feed";
@@ -46,6 +54,7 @@ pub const AUDIO_FEED_CHANNEL: &str = "burst.audio.feed";
 pub const METHOD_JOIN: &str = "Join";
 pub const METHOD_FEED_STATE: &str = "FeedState";
 pub const METHOD_SET_TIMELINE: &str = "SetTimeline";
+pub const PRESENCE_SLOT: &str = ".presence";
 pub const TIMELINE_SLOT: &str = ".timeline";
 
 /// 512 slots * 10ms = 5.12 seconds of lock-free retained audio window capacity.
@@ -55,6 +64,10 @@ const RECENT_STATE_PER_SLOT: usize = 128;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct JoinReply {
+    pub self_diver_id: u64,
+    pub presence_token: u64,
+    pub divers: Vec<DiverSnapshot>,
+    pub presence_rev: u64,
     pub timeline: Timeline,
     pub slots: BTreeMap<String, TimedSlotValue>,
     #[serde(default)]
@@ -87,6 +100,8 @@ struct AudioCache {
 }
 
 struct BurstHub {
+    presence: Mutex<PresenceRegistry>,
+    presence_tx: watch::Sender<PresenceRoster>,
     state: RwLock<HubState>,
     state_tx: broadcast::Sender<TimedSlotUpdate>,
     audio_tx: broadcast::Sender<(u64, Bytes)>,
@@ -98,6 +113,8 @@ impl BurstHub {
         let (state_tx, _) = broadcast::channel(512);
         let (audio_tx, _) = broadcast::channel(1024);
         Self {
+            presence: Mutex::new(PresenceRegistry::default()),
+            presence_tx: watch::channel(PresenceRoster::default()).0,
             state: RwLock::new(HubState {
                 timeline,
                 next_rev: 1,
@@ -117,6 +134,10 @@ impl BurstHub {
         let watermark = cache.next_delivery.checked_sub(1);
         (
             JoinReply {
+                self_diver_id: 0,
+                presence_token: 0,
+                divers: vec![],
+                presence_rev: 0,
                 timeline: guard.timeline,
                 slots: guard.slots.clone(),
                 history: guard
@@ -224,7 +245,42 @@ impl BurstServer {
             })
             .await;
 
-        let handle = Arc::new(server).listener(listen).spawn().await?;
+        let server = Arc::new(server);
+        let weak_server = Arc::downgrade(&server);
+        let presence_hub = hub.clone();
+        server
+            .register_channel_datagram(
+                PRESENCE_DATAGRAM_CHANNEL,
+                PRESENCE_CHANNEL_ID,
+                move |chan: DatagramChannel<JsonCodec>| {
+                    let hub = presence_hub.clone();
+                    let server = weak_server.clone();
+                    async move {
+                        loop {
+                            let pose = match chan.recv_event::<PresenceMoveDatagram>().await {
+                                Ok(pose) => pose,
+                                Err(NetworkError::Codec(_)) => continue,
+                                Err(_) => break,
+                            };
+                            let update =
+                                hub.presence.lock().expect("presence lock").apply_move(pose);
+                            if let Some(update) = update {
+                                let Some(server) = server.upgrade() else {
+                                    break;
+                                };
+                                let _ = server
+                                    .broadcast::<PresenceBroadcast, JsonCodec>(
+                                        PRESENCE_DATAGRAM_CHANNEL,
+                                        &update,
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                },
+            )
+            .await;
+        let handle = server.listener(listen).spawn().await?;
         Ok(Self { handle, hub })
     }
 
@@ -258,14 +314,38 @@ impl BurstServer {
     }
 }
 
+// Drop runs on all exits, including ? and task cancellation.
+struct DiverSession {
+    hub: Arc<BurstHub>,
+    id: u64,
+}
+impl Drop for DiverSession {
+    fn drop(&mut self) {
+        let mut registry = self.hub.presence.lock().expect("presence lock");
+        registry.remove(self.id);
+        self.hub.presence_tx.send_replace(registry.roster());
+    }
+}
+
+// JoinHandle alone detaches on Drop. Own cancellation explicitly so even a
+// handler cancelled during stream setup cannot leave a forwarding task alive.
+struct ControlForwarders(Vec<JoinHandle<()>>);
+impl Drop for ControlForwarders {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
 async fn serve_control(
     hub: Arc<BurstHub>,
     ctx: Arc<ConnectionContext>,
     channel: Arc<UnisonChannel>,
 ) -> std::result::Result<(), NetworkError> {
-    let mut forwarders: Vec<JoinHandle<()>> = Vec::new();
-
-    let res = loop {
+    let mut forwarders = ControlForwarders(Vec::new());
+    let mut session: Option<DiverSession> = None;
+    loop {
         let message = match channel.recv().await {
             Ok(msg) if msg.msg_type == MessageType::Request => msg,
             Ok(_) => continue,
@@ -275,16 +355,61 @@ async fn serve_control(
 
         match message.method.as_str() {
             METHOD_JOIN => {
+                if session.is_some() {
+                    channel
+                        .send_error(
+                            message.id,
+                            &message.method,
+                            &serde_json::json!({"error":"already joined"}),
+                        )
+                        .await?;
+                    continue;
+                }
+                let req: JoinRequest = message
+                    .payload_as_value()
+                    .and_then(|v| serde_json::from_value(v).map_err(Into::into))?;
+                let mut presence_rx = hub.presence_tx.subscribe();
+                let (id, token, roster) = {
+                    let mut registry = hub.presence.lock().expect("presence lock");
+                    let (id, token) = registry
+                        .join(req.display_name)
+                        .map_err(|e| NetworkError::Protocol(e.to_string()))?;
+                    let roster = registry.roster();
+                    hub.presence_tx.send_replace(roster.clone());
+                    (id, token, roster)
+                };
+                session = Some(DiverSession {
+                    hub: hub.clone(),
+                    id,
+                });
                 // Subscribe to state & audio broadcasts BEFORE taking snapshot so no update is missed
                 let mut state_rx = hub.state_tx.subscribe();
                 let mut audio_rx = hub.audio_tx.subscribe();
-                let (snapshot, recent, watermark) = hub.snapshot().await;
+                let (mut snapshot, recent, watermark) = hub.snapshot().await;
+                snapshot.self_diver_id = id;
+                snapshot.presence_token = token;
+                snapshot.divers = roster.divers;
+                snapshot.presence_rev = roster.rev;
 
                 let state_stream = ctx.open_server_stream(STATE_FEED_CHANNEL).await?;
                 let audio_stream = ctx.open_server_stream(AUDIO_FEED_CHANNEL).await?;
 
                 let state_task = tokio::spawn(async move {
-                    while let Ok(update) = state_rx.recv().await {
+                    loop {
+                        let update = tokio::select! {
+                            changed = presence_rx.changed() => {
+                                if changed.is_err() { break; }
+                                let roster = presence_rx.borrow_and_update().clone();
+                                TimedSlotUpdate { slot: PRESENCE_SLOT.into(), entry: TimedSlotValue {
+                                    rev: roster.rev, at_time_us: TimeUs(0), at_beats: crate::timeline::Beats(0),
+                                    value: serde_json::to_value(roster).expect("roster JSON"),
+                                }}
+                            }
+                            update = state_rx.recv() => match update {
+                                Ok(update) => update,
+                                Err(_) => break,
+                            }
+                        };
                         let Ok(bytes) = serde_json::to_vec(&update) else {
                             continue;
                         };
@@ -315,8 +440,8 @@ async fn serve_control(
                     let _ = audio_stream.close_stream().await;
                 });
 
-                forwarders.push(state_task);
-                forwarders.push(audio_task);
+                forwarders.0.push(state_task);
+                forwarders.0.push(audio_task);
 
                 channel
                     .send_response(message.id, &message.method, &snapshot)
@@ -349,8 +474,8 @@ async fn serve_control(
                 let req: FeedStateRequest = message
                     .payload_as_value()
                     .and_then(|v| serde_json::from_value(v).map_err(Into::into))?;
-                if req.slot == TIMELINE_SLOT {
-                    channel.send_error(message.id, &message.method, &serde_json::json!({"error": "use SetTimeline for reserved .timeline slot"})).await?;
+                if req.slot == TIMELINE_SLOT || req.slot == PRESENCE_SLOT {
+                    channel.send_error(message.id, &message.method, &serde_json::json!({"error": "reserved slot: use SetTimeline for .timeline; .presence is server-owned"})).await?;
                     continue;
                 }
                 let entry = hub.apply_state(req).await;
@@ -368,12 +493,7 @@ async fn serve_control(
                     .await?;
             }
         }
-    };
-
-    for task in forwarders {
-        task.abort();
     }
-    res
 }
 
 async fn serve_audio_ingest(
@@ -458,6 +578,11 @@ impl BurstFeeder {
 /// Reliable State Stream と Reliable Audio Stream を受け取り、
 /// CoreAudio の出力時刻（`mHostTime + outputLatency`）で 24/48 Audio と空間状態を同期させる。
 pub struct BurstViewer {
+    presence: Arc<Mutex<ViewerPresence>>,
+    datagram: Arc<DatagramChannel<JsonCodec>>,
+    self_diver_id: u64,
+    presence_token: u64,
+    pose_seq: AtomicU64,
     client: ProtocolClient,
     control: UnisonChannel,
     timeline: Arc<SyncRwLock<Timeline>>,
@@ -473,6 +598,14 @@ pub struct BurstViewer {
 
 impl BurstViewer {
     pub async fn join(addr: SocketAddr, latency_offset_us: i64) -> Result<Self> {
+        Self::join_as(addr, latency_offset_us, None).await
+    }
+
+    pub async fn join_as(
+        addr: SocketAddr,
+        latency_offset_us: i64,
+        display_name: Option<String>,
+    ) -> Result<Self> {
         let client = ProtocolClient::insecure_localhost()?;
         let state_acceptor = FeedAcceptor::register(&client, STATE_FEED_CHANNEL).await;
         let audio_acceptor = FeedAcceptor::register(&client, AUDIO_FEED_CHANNEL).await;
@@ -482,7 +615,21 @@ impl BurstViewer {
             .await
             .context("Viewer failed to connect to BurstServer")?;
         let control = client.open_channel(CONTROL_CHANNEL).await?;
-        let reply: JoinReply = control.request(METHOD_JOIN, &serde_json::json!({})).await?;
+        let datagram = Arc::new(
+            client
+                .open_datagram_channel(PRESENCE_DATAGRAM_CHANNEL, PRESENCE_CHANNEL_ID)
+                .await?,
+        );
+        let reply: JoinReply = control
+            .request(METHOD_JOIN, &JoinRequest { display_name })
+            .await?;
+        let presence = Arc::new(Mutex::new(ViewerPresence::new(
+            reply.self_diver_id,
+            PresenceRoster {
+                rev: reply.presence_rev,
+                divers: reply.divers,
+            },
+        )));
 
         let state_stream = state_acceptor
             .wait(FEED_PATIENCE)
@@ -522,10 +669,22 @@ impl BurstViewer {
         // Spawn Reliable State Lane receiver task
         let state_buf_clone = state_buffer.clone();
         let timeline_clone = timeline.clone();
+        let presence_clone = presence.clone();
         let state_task = tokio::spawn(async move {
             let mut count = 0_usize;
             while let Ok(TypedFrame::Raw(bytes)) = state_stream.recv_typed_frame().await {
                 if let Ok(update) = serde_json::from_slice::<TimedSlotUpdate>(&bytes) {
+                    if update.slot == PRESENCE_SLOT {
+                        if let Ok(roster) =
+                            serde_json::from_value::<PresenceRoster>(update.entry.value)
+                        {
+                            presence_clone
+                                .lock()
+                                .expect("presence lock")
+                                .reconcile(roster);
+                        }
+                        continue;
+                    }
                     if update.slot == TIMELINE_SLOT
                         && update.entry.rev > timeline_rev
                         && let Ok(value) =
@@ -565,7 +724,23 @@ impl BurstViewer {
             }
         });
 
+        let dg = datagram.clone();
+        let presence_recv = presence.clone();
+        let presence_task = tokio::spawn(async move {
+            loop {
+                match dg.recv_event::<PresenceBroadcast>().await {
+                    Ok(pose) => presence_recv.lock().expect("presence lock").receive(pose),
+                    Err(NetworkError::Codec(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+        });
         Ok(Self {
+            presence,
+            datagram,
+            self_diver_id: reply.self_diver_id,
+            presence_token: reply.presence_token,
+            pose_seq: AtomicU64::new(0),
             client,
             control,
             timeline,
@@ -576,8 +751,29 @@ impl BurstViewer {
             playhead_time_us,
             latency_offset_us,
             renderer,
-            tasks: vec![state_task, audio_task],
+            tasks: vec![state_task, audio_task, presence_task],
         })
+    }
+
+    pub fn self_diver_id(&self) -> u64 {
+        self.self_diver_id
+    }
+
+    pub async fn send_pose(&self, pos: [f32; 3], yaw_deg: f32) -> Result<()> {
+        if !valid_pose(pos, yaw_deg) {
+            bail!("invalid floor pose");
+        }
+        let seq = self.pose_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        self.datagram
+            .send_event(&PresenceMoveDatagram {
+                diver_id: self.self_diver_id,
+                presence_token: self.presence_token,
+                seq,
+                pos,
+                yaw_deg,
+            })
+            .await?;
+        Ok(())
     }
 
     pub fn timeline(&self) -> Timeline {
@@ -652,7 +848,9 @@ impl BurstViewer {
             .and_then(|entry| entry.value.as_str())
             .and_then(|kdl_src| ClubBlueprint::parse_kdl(kdl_src).ok());
         let club_ref = dynamic_club.as_ref().unwrap_or(fallback_club);
-        evaluate_scene(club_ref, &self.timeline(), playhead, &slots)
+        let mut frame = evaluate_scene(club_ref, &self.timeline(), playhead, &slots);
+        frame.divers = self.presence.lock().expect("presence lock").evaluate();
+        frame
     }
 
     pub async fn wait_for_audio_chunks(
