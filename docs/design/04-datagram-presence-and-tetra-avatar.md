@@ -43,5 +43,3 @@ Swift は自機をローカル予測表示し、他機は Rust の補間結果�
 - 2026-12-01: 3 レーンと lifecycle、補間、bevel の Draft。
 
 - 2026-12-01: 実装・RED/GREEN・ネイティブ描画 PNG を確認。位相停止時の lifecycle、未知 ID / stale pose、法線、反転防止を検証対象に追加。
-
-検証記録: [Phase 3 verification](../../artifacts/presence/verification.md)。
