@@ -110,14 +110,11 @@ impl BurstHub {
         }
     }
 
-    async fn snapshot(&self) -> (JoinReply, VecDeque<(u64, Bytes)>) {
+    async fn snapshot(&self) -> (JoinReply, VecDeque<(u64, Bytes)>, Option<u64>) {
         let guard = self.state.read().await;
-        let audio = self
-            .audio_cache
-            .lock()
-            .expect("audio cache lock")
-            .recent
-            .clone();
+        let cache = self.audio_cache.lock().expect("audio cache lock");
+        let audio = cache.recent.clone();
+        let watermark = cache.next_delivery.checked_sub(1);
         (
             JoinReply {
                 timeline: guard.timeline,
@@ -134,6 +131,7 @@ impl BurstHub {
                     .collect(),
             },
             audio,
+            watermark,
         )
     }
 
@@ -280,7 +278,7 @@ async fn serve_control(
                 // Subscribe to state & audio broadcasts BEFORE taking snapshot so no update is missed
                 let mut state_rx = hub.state_tx.subscribe();
                 let mut audio_rx = hub.audio_tx.subscribe();
-                let (snapshot, recent) = hub.snapshot().await;
+                let (snapshot, recent, watermark) = hub.snapshot().await;
 
                 let state_stream = ctx.open_server_stream(STATE_FEED_CHANNEL).await?;
                 let audio_stream = ctx.open_server_stream(AUDIO_FEED_CHANNEL).await?;
@@ -298,7 +296,7 @@ async fn serve_control(
                 });
 
                 let audio_task = tokio::spawn(async move {
-                    let mut last_delivery = None;
+                    let mut last_delivery = watermark;
                     for (delivery, raw_chunk) in recent {
                         if audio_stream.send_raw_frame(&raw_chunk).await.is_err() {
                             return;
@@ -687,5 +685,43 @@ impl BurstViewer {
         }
         let _ = self.control.close().await;
         let _ = self.client.disconnect().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::timeline::{Beats, Tempo};
+
+    // Memory: mem_1ChaRYA6npD2rGb3zUmGsi
+    #[tokio::test]
+    async fn snapshot_retains_delivery_watermark_when_timeline_clears_audio_cache() {
+        let timeline = Timeline {
+            tempo: Tempo::from_bpm(120.),
+            beat_origin: Beats(0),
+            time_origin_us: TimeUs(0),
+        };
+        let hub = BurstHub::new(timeline);
+        assert_eq!(hub.snapshot().await.2, None);
+        let mut rx = hub.audio_tx.subscribe();
+        hub.broadcast_audio(Bytes::from_static(b"old timeline"));
+        let (_, recent, watermark) = hub.snapshot().await;
+        assert_eq!(watermark, recent.back().map(|(id, _)| *id));
+        hub.set_timeline(Timeline {
+            time_origin_us: TimeUs(1_000_000),
+            ..timeline
+        })
+        .await;
+        let (_, recent, watermark) = hub.snapshot().await;
+        assert!(recent.is_empty());
+        let (stale_delivery, _) = rx.recv().await.unwrap();
+        assert_eq!(
+            watermark,
+            Some(stale_delivery),
+            "the snapshot must exclude already-subscribed old audio even when the cache is empty"
+        );
+        hub.broadcast_audio(Bytes::from_static(b"new timeline"));
+        let (new_delivery, _) = rx.recv().await.unwrap();
+        assert!(Some(new_delivery) > watermark);
     }
 }

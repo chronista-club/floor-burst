@@ -316,6 +316,14 @@ async fn send_beat_cue(feeder: &BurstFeeder, timeline: &Timeline, beat: i64) -> 
     Ok(())
 }
 
+fn send_viewer_line(output: &mut impl Write, line: &str) -> std::io::Result<bool> {
+    match writeln!(output, "{line}").and_then(|()| output.flush()) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 async fn run_view(args: ViewArgs) -> Result<()> {
     let fallback = ClubBlueprint::parse_kdl(&read_club(&args.club)?)?;
     let mut viewer = BurstViewer::join(args.connect, args.latency_ms as i64 * 1000).await?;
@@ -357,8 +365,9 @@ async fn run_view(args: ViewArgs) -> Result<()> {
                     if window.child.try_wait()?.is_some() {
                         break;
                     }
-                    writeln!(window.stdin, "{}", serde_json::to_string(&frame)?)?;
-                    window.stdin.flush()?;
+                    if !send_viewer_line(&mut window.stdin, &serde_json::to_string(&frame)?)? {
+                        break;
+                    }
                 }
                 let beat = frame.beat.floor() as i64;
                 if last_beat != Some(beat) {
@@ -961,4 +970,35 @@ async fn run_demo(
     viewer.close().await;
     server.shutdown().await;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::BufWriter;
+
+    // Memory: mem_1ChaRYA6npD2rGb3zUmGsi
+    #[test]
+    fn closed_viewer_pipe_is_normal_exit_for_write_and_flush() {
+        let mut child = ProcessCommand::new("/usr/bin/true")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(!send_viewer_line(&mut stdin, "{}").expect("write BrokenPipe is normal shutdown"));
+        let mut buffered = BufWriter::new(stdin);
+        assert!(
+            !send_viewer_line(&mut buffered, "{}").expect("flush BrokenPipe is normal shutdown")
+        );
+    }
+
+    #[test]
+    fn viewer_line_is_flushed_and_other_io_errors_are_not_hidden() {
+        let mut output = Vec::new();
+        assert!(send_viewer_line(&mut output, "{}").unwrap());
+        assert_eq!(output, b"{}\n");
+        let mut read_only = std::fs::File::open("/dev/null").unwrap();
+        assert!(send_viewer_line(&mut read_only, "{}").is_err());
+    }
 }
