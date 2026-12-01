@@ -3,17 +3,19 @@
 
 use std::f64::consts::PI;
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command as ProcessCommand, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
-use floor_burst::audio::{AudioChunk, DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE, S24_MAX, pack_s24le};
+use clap::{Args, Parser, Subcommand};
+use floor_burst::audio::{AudioChunk, DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE, S24_MAX};
 use floor_burst::club::{CLUB_BLUEPRINT_SLOT, ClubBlueprint, evaluate_scene};
 use floor_burst::macos_audio::MachTimebase;
 use floor_burst::timeline::{Beats, MICROBEATS_PER_BEAT, Tempo, TimeUs, Timeline};
 use floor_burst::transport::{BurstFeeder, BurstServer, BurstViewer};
+use floor_burst::wav::write_s24le_wav;
 use serde_json::json;
 
 #[derive(Parser)]
@@ -28,6 +30,17 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// 中継サーバーを Ctrl-C まで実行
+    Server {
+        #[arg(long, default_value = "127.0.0.1:7880")]
+        listen: String,
+        #[arg(long, default_value_t = 128.0, value_parser = parse_bpm)]
+        bpm: f64,
+    },
+    /// Club と WAV または内蔵シンセを実時間で送出
+    Feed(FeedArgs),
+    /// 演奏中の Club へ入室
+    View(ViewArgs),
     /// ローカル QUIC 上で Feeder ──▶ Field Server ──▶ Mac Viewer (実機 CoreAudio 出力＋KDL Club 3D 描画) を実行する
     Demo {
         #[arg(long, default_value_t = 128.0)]
@@ -53,6 +66,363 @@ enum Command {
     },
 }
 
+#[derive(Args)]
+struct FeedArgs {
+    #[arg(long, default_value = "127.0.0.1:7880")]
+    connect: SocketAddr,
+    #[arg(long, default_value = "clubs/underground-floor.kdl")]
+    club: PathBuf,
+    #[arg(long)]
+    swap_club: Option<PathBuf>,
+    #[arg(long)]
+    wav: Option<PathBuf>,
+    #[arg(long, default_value_t = 128.0, value_parser = parse_bpm)]
+    bpm: f64,
+    #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u32).range(1..))]
+    beats: u32,
+    #[arg(long = "loop")]
+    repeat: bool,
+}
+
+#[derive(Args)]
+struct ViewArgs {
+    #[arg(long, default_value = "127.0.0.1:7880")]
+    connect: SocketAddr,
+    #[arg(long, default_value = "clubs/underground-floor.kdl")]
+    club: PathBuf,
+    #[arg(long)]
+    window: bool,
+    #[arg(long)]
+    mute: bool,
+    #[arg(long, default_value_t = 40, value_parser = clap::value_parser!(u64).range(0..=1000))]
+    latency_ms: u64,
+    #[arg(long)]
+    duration_secs: Option<u64>,
+}
+
+fn parse_bpm(value: &str) -> std::result::Result<f64, String> {
+    let bpm = value.parse::<f64>().map_err(|e| e.to_string())?;
+    if !bpm.is_finite() || !(1.0..=1000.0).contains(&bpm) {
+        return Err("BPM must be finite and between 1 and 1000".into());
+    }
+    Ok(bpm)
+}
+
+async fn run_server(listen: &str, bpm: f64) -> Result<()> {
+    let timeline = Timeline {
+        tempo: Tempo::from_bpm(bpm),
+        beat_origin: Beats(0),
+        time_origin_us: TimeUs(MachTimebase::system().now_micros()),
+    };
+    let server = BurstServer::start(listen, timeline).await?;
+    // Register the signal handler before announcing readiness.
+    let stop = tokio::signal::ctrl_c();
+    tokio::pin!(stop);
+    tokio::select! {
+        biased;
+        signal = &mut stop => { server.shutdown().await; return signal.map_err(Into::into); }
+        _ = std::future::ready(()) => {}
+    }
+    println!(
+        "floor-burst Server listening on {} (BPM: {bpm})",
+        server.local_addr()
+    );
+    let result = stop.await;
+    server.shutdown().await;
+    result.map_err(Into::into)
+}
+
+fn read_club(path: &Path) -> Result<String> {
+    let kdl = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read club: {}", path.display()))?;
+    ClubBlueprint::parse_kdl(&kdl)?;
+    Ok(kdl)
+}
+
+const SEND_LEAD_US: i64 = 250_000;
+const LIVE_CHUNK_FRAMES: u64 = 480;
+
+fn frame_time(timeline: &Timeline, frame: u64) -> TimeUs {
+    TimeUs(
+        timeline.time_origin_us.0
+            + ((frame as i128 * 1_000_000) / DEFAULT_SAMPLE_RATE as i128) as i64,
+    )
+}
+
+async fn wait_until_host(target_us: i64) {
+    let remaining = target_us - MachTimebase::system().now_micros();
+    if remaining > 0 {
+        tokio::time::sleep(Duration::from_micros(remaining as u64)).await;
+    }
+}
+
+async fn run_feed(args: FeedArgs) -> Result<()> {
+    let club = read_club(&args.club)?;
+    let swap = args.swap_club.as_deref().map(read_club).transpose()?;
+    let wav = args
+        .wav
+        .as_deref()
+        .map(floor_burst::wav::read_wav_file)
+        .transpose()?;
+    if let Some(audio) = &wav {
+        anyhow::ensure!(
+            audio.sample_rate == DEFAULT_SAMPLE_RATE,
+            "live feed requires a 48000 Hz WAV; got {} Hz",
+            audio.sample_rate
+        );
+    }
+    let feeder = BurstFeeder::connect(args.connect).await?;
+    let timeline = Timeline {
+        tempo: Tempo::from_bpm(args.bpm),
+        beat_origin: Beats(0),
+        time_origin_us: TimeUs(MachTimebase::system().now_micros() + 120_000),
+    };
+    let total_frames = wav.as_ref().map_or_else(
+        || {
+            ((u128::from(args.beats)
+                * timeline.tempo.micros_per_beat as u128
+                * u128::from(DEFAULT_SAMPLE_RATE))
+                / 1_000_000) as u64
+        },
+        |audio| (audio.samples.len() / 2) as u64,
+    );
+    let result = async {
+        feeder.set_timeline(timeline).await?;
+        println!(
+            "Perform: {} at {} BPM, {} frames{}",
+            args.wav
+                .as_ref()
+                .map_or("synth".into(), |p| p.display().to_string()),
+            args.bpm,
+            total_frames,
+            if args.repeat { " (loop)" } else { "" }
+        );
+        let mut seq = 0;
+        let mut cycle_start = 0;
+        let mut next_beat = 0_i64;
+        loop {
+            wait_until_host(frame_time(&timeline, cycle_start).0 - SEND_LEAD_US).await;
+            feeder
+                .feed_state(
+                    CLUB_BLUEPRINT_SLOT,
+                    frame_time(&timeline, cycle_start),
+                    json!(club),
+                )
+                .await?;
+            let swap_time = frame_time(&timeline, cycle_start + total_frames / 2);
+            let mut swapped = false;
+            let mut offset = 0;
+            while offset < total_frames {
+                let begin = frame_time(&timeline, cycle_start + offset);
+                wait_until_host(begin.0 - SEND_LEAD_US).await;
+                // Cues are sent only alongside the audio horizon, never the entire performance.
+                while timeline.from_beats(Beats(next_beat * MICROBEATS_PER_BEAT)) <= begin {
+                    send_beat_cue(&feeder, &timeline, next_beat).await?;
+                    next_beat += 1;
+                }
+                if !swapped && begin >= swap_time {
+                    if let Some(kdl) = &swap {
+                        feeder
+                            .feed_state(CLUB_BLUEPRINT_SLOT, swap_time, json!(kdl))
+                            .await?;
+                    }
+                    swapped = true;
+                }
+                let frames = LIVE_CHUNK_FRAMES.min(total_frames - offset);
+                let samples = if let Some(audio) = &wav {
+                    audio.samples[(offset * 2) as usize..((offset + frames) * 2) as usize].to_vec()
+                } else {
+                    let mut samples = Vec::with_capacity(frames as usize * 2);
+                    for frame in offset..offset + frames {
+                        let relative_us =
+                            frame as f64 * 1_000_000.0 / f64::from(DEFAULT_SAMPLE_RATE);
+                        let beat_pos = relative_us / timeline.tempo.micros_per_beat as f64;
+                        let (l, r) = synthesize_club_frame_s24(
+                            beat_pos,
+                            beat_pos.fract() * timeline.tempo.micros_per_beat as f64 / 1_000_000.0,
+                            beat_pos.floor() as u32,
+                            args.beats,
+                        );
+                        samples.extend([l, r]);
+                    }
+                    samples
+                };
+                let chunk = AudioChunk::from_s24_frames(
+                    seq,
+                    begin,
+                    timeline.to_beats(begin),
+                    DEFAULT_SAMPLE_RATE,
+                    2,
+                    &samples,
+                );
+                feeder.feed_audio(&chunk).await?;
+                seq += 1;
+                offset += frames;
+            }
+            let end = frame_time(&timeline, cycle_start + total_frames);
+            // A very short WAV may have its swap/cue inside the last partial chunk.
+            wait_until_host(end.0 - SEND_LEAD_US).await;
+            while timeline.from_beats(Beats(next_beat * MICROBEATS_PER_BEAT)) < end {
+                send_beat_cue(&feeder, &timeline, next_beat).await?;
+                next_beat += 1;
+            }
+            if !swapped && let Some(kdl) = &swap {
+                feeder
+                    .feed_state(CLUB_BLUEPRINT_SLOT, swap_time, json!(kdl))
+                    .await?;
+            }
+            if !args.repeat {
+                wait_until_host(end.0 + 100_000).await;
+                println!("Performance finished: {seq} audio chunks");
+                break;
+            }
+            cycle_start += total_frames;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let result = tokio::select! {
+        result = result => result,
+        signal = tokio::signal::ctrl_c() => signal.map_err(Into::into),
+    };
+    feeder.close().await;
+    result
+}
+
+async fn send_beat_cue(feeder: &BurstFeeder, timeline: &Timeline, beat: i64) -> Result<()> {
+    let at = timeline.from_beats(Beats(beat * MICROBEATS_PER_BEAT));
+    let (color, camera, intensity) = match beat % 4 {
+        0 => ("#00b4d8", "wide", 1.8),
+        1 => ("#3a86ff", "orbit", 2.4),
+        2 => ("#ffd166", "drop-closeup", 4.2),
+        _ => ("#ffffff", "orbit", 3.0),
+    };
+    for (slot, value) in [
+        (
+            "stage",
+            json!({"beat": beat + 1, "color": color, "intensity": intensity, "rot_y": beat as f64 * 15., "pulse": 1.}),
+        ),
+        (
+            "laser",
+            json!({"color": color, "intensity": intensity * 1.1, "pulse": 0.8}),
+        ),
+        (
+            "floor",
+            json!({"color": "#13293d", "intensity": intensity * 0.7}),
+        ),
+        ("camera", json!({"rig": camera})),
+    ] {
+        feeder.feed_state(slot, at, value).await?;
+    }
+    Ok(())
+}
+
+fn send_viewer_line(output: &mut impl Write, line: &str) -> std::io::Result<bool> {
+    match writeln!(output, "{line}").and_then(|()| output.flush()) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+async fn run_view(args: ViewArgs) -> Result<()> {
+    let fallback = ClubBlueprint::parse_kdl(&read_club(&args.club)?)?;
+    let mut viewer = BurstViewer::join(args.connect, args.latency_ms as i64 * 1000).await?;
+    let result = async {
+        let hw = if args.mute {
+            None
+        } else {
+            Some(viewer.start_coreaudio_output()?)
+        };
+        let mut window = if args.window {
+            Some(LiveWindow::spawn()?)
+        } else {
+            None
+        };
+        println!(
+            "Viewer joined {} ({})",
+            args.connect,
+            if args.mute { "mute" } else { "CoreAudio" }
+        );
+        let start = std::time::Instant::now();
+        let mut last_beat = None;
+        let mut tick = tokio::time::interval(Duration::from_millis(16));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let run = async {
+            loop {
+                tick.tick().await;
+                if args
+                    .duration_secs
+                    .is_some_and(|secs| start.elapsed() >= Duration::from_secs(secs))
+                {
+                    break;
+                }
+                if args.mute {
+                    // Zero-length output still reclaims expired chunks and publishes host - latency.
+                    viewer.render_coreaudio_frame(MachTimebase::system().now_micros(), 0, &mut []);
+                }
+                let frame = viewer.evaluate_current_scene(&fallback);
+                if let Some(window) = window.as_mut() {
+                    if window.child.try_wait()?.is_some() {
+                        break;
+                    }
+                    if !send_viewer_line(&mut window.stdin, &serde_json::to_string(&frame)?)? {
+                        break;
+                    }
+                }
+                let beat = frame.beat.floor() as i64;
+                if last_beat != Some(beat) {
+                    println!(
+                        "club='{}' beat={:.2} camera='{}' playhead={}us",
+                        frame.club_name, frame.beat, frame.active_camera.id, frame.playhead_time_us
+                    );
+                    last_beat = Some(beat);
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let result = tokio::select! {
+            result = run => result,
+            signal = tokio::signal::ctrl_c() => signal.map_err(Into::into),
+        };
+        drop(window);
+        if let Some(hw) = hw {
+            hw.stop();
+        }
+        result
+    }
+    .await;
+    viewer.close().await;
+    result
+}
+
+struct LiveWindow {
+    child: Child,
+    stdin: ChildStdin,
+}
+
+impl LiveWindow {
+    fn spawn() -> Result<Self> {
+        let (child, stdin) = spawn_macos_3d_viewer(None, None)?;
+        Ok(Self { child, stdin })
+    }
+}
+
+impl Drop for LiveWindow {
+    fn drop(&mut self) {
+        let _ = writeln!(self.stdin, "QUIT");
+        let _ = self.stdin.flush();
+        // Bound cleanup even if the native renderer is no longer reading stdin.
+        for _ in 0..20 {
+            if self.child.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -69,6 +439,9 @@ async fn main() -> Result<()> {
         snapshot: None,
         record: None,
     }) {
+        Command::Server { listen, bpm } => run_server(&listen, bpm).await?,
+        Command::Feed(args) => run_feed(args).await?,
+        Command::View(args) => run_view(args).await?,
         Command::Demo {
             bpm,
             beats,
@@ -152,40 +525,6 @@ fn synthesize_club_frame_s24(
     let right = (((kick + arp + hat * 1.2 + right_chord) * master_fade).clamp(-0.95, 0.95)
         * (S24_MAX as f64)) as i32;
     (left, right)
-}
-
-/// 24-bit / 48kHz signed little-endian stereo WAV ファイルを書き出す
-fn write_s24le_wav(
-    path: &Path,
-    interleaved_s24: &[i32],
-    sample_rate: u32,
-    channels: u8,
-) -> Result<()> {
-    let bytes_per_sample = 3_u32;
-    let data_bytes = (interleaved_s24.len() as u32) * bytes_per_sample;
-    let byte_rate = sample_rate * (channels as u32) * bytes_per_sample;
-    let block_align = (channels as u16) * (bytes_per_sample as u16);
-
-    let mut buf = Vec::with_capacity(44 + data_bytes as usize);
-    buf.extend_from_slice(b"RIFF");
-    buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
-    buf.extend_from_slice(b"WAVE");
-    buf.extend_from_slice(b"fmt ");
-    buf.extend_from_slice(&16_u32.to_le_bytes()); // PCM fmt chunk size
-    buf.extend_from_slice(&1_u16.to_le_bytes()); // AudioFormat = 1 (PCM)
-    buf.extend_from_slice(&(channels as u16).to_le_bytes());
-    buf.extend_from_slice(&sample_rate.to_le_bytes());
-    buf.extend_from_slice(&byte_rate.to_le_bytes());
-    buf.extend_from_slice(&block_align.to_le_bytes());
-    buf.extend_from_slice(&24_u16.to_le_bytes()); // 24-bit
-    buf.extend_from_slice(b"data");
-    buf.extend_from_slice(&data_bytes.to_le_bytes());
-
-    for &sample in interleaved_s24 {
-        buf.extend_from_slice(&pack_s24le(sample));
-    }
-
-    std::fs::write(path, buf).with_context(|| format!("failed to write WAV: {}", path.display()))
 }
 
 fn spawn_macos_3d_viewer(
@@ -631,4 +970,35 @@ async fn run_demo(
     viewer.close().await;
     server.shutdown().await;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::BufWriter;
+
+    // Memory: mem_1ChaRYA6npD2rGb3zUmGsi
+    #[test]
+    fn closed_viewer_pipe_is_normal_exit_for_write_and_flush() {
+        let mut child = ProcessCommand::new("/usr/bin/true")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(!send_viewer_line(&mut stdin, "{}").expect("write BrokenPipe is normal shutdown"));
+        let mut buffered = BufWriter::new(stdin);
+        assert!(
+            !send_viewer_line(&mut buffered, "{}").expect("flush BrokenPipe is normal shutdown")
+        );
+    }
+
+    #[test]
+    fn viewer_line_is_flushed_and_other_io_errors_are_not_hidden() {
+        let mut output = Vec::new();
+        assert!(send_viewer_line(&mut output, "{}").unwrap());
+        assert_eq!(output, b"{}\n");
+        let mut read_only = std::fs::File::open("/dev/null").unwrap();
+        assert!(send_viewer_line(&mut read_only, "{}").is_err());
+    }
 }

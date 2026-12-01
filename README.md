@@ -1,6 +1,11 @@
 # floor-burst
 
-Chronista Club の **floor-burst** —— `field` の上に立ち上がり、演者が音（24-bit / 48kHz）と空間の状態を送り（Feed）、入った観客が Mac / Apple Vision Pro で受け取って体験する場所。
+> **Make your club. Perform. Dive in together.**
+>
+> 自分の「欲しい場所（Club）」を作り、演じ、みんなで飛び込もう。
+
+音楽の club、VTuber の部屋、朗読会、演劇、ライブ会場。**floor-burst** は、それぞれの「欲しい場所（Club）」を作り、24-bit / 48kHz の無欠落な音声転送と立体空間を一緒に味わう母艦です。
+KDL で場所を組み、演者が送り、観客は演奏途中から同じ Timeline に合流します。現在の CLI は同一 Mac 上で動作します。
 
 ## 位置づけ
 
@@ -24,10 +29,29 @@ Chronista Club の **floor-burst** —— `field` の上に立ち上がり、演
 
 ## 動かす・確かめる
 
+macOS と Rust、`--window` には Xcode Command Line Tools が必要です。まず `cargo build` を実行し、別々のターミナルで起動します。
+
 ```bash
-cargo test              # 同期コア単体テスト (11件) ＋ QUIC Reliable 2レーン End-to-End 同期テスト
-cargo run -- demo       # Feeder ──▶ Field Server ──▶ Mac Viewer (CoreAudio 時計駆動) の最小ループ実行
+# 1. Server
+./target/debug/floor-burst server
+
+# 2. 演者: シンセを繰り返し演奏。WAV を使う場合は --wav music-48k.wav
+./target/debug/floor-burst feed --beats 32 --loop --swap-club clubs/live-arena.kdl
+
+# 3. 観客: いつでも途中入場
+./target/debug/floor-burst view --window
+
+# 4. もう一人の観客: 同じ Mac では --mute で二重発音を避ける
+./target/debug/floor-burst view --window --mute
+
+# 既存の単一プロセスデモ・録画も利用可能
+./target/debug/floor-burst demo --beats 8 --window
+cargo test
 ```
+
+終了は Ctrl-C、Viewer はウィンドウを閉じても終了します。自動終了は `view --duration-secs 10`。
+WAV 入力は 48kHz PCM16/24/32 または float32、mono/stereo に対応します。
+詳しい実行手順と同期の範囲は [Getting Started](docs/guide/01-getting-started.md)、[spec 03](docs/spec/03-live-perform-and-dive.md)、[design 03](docs/design/03-live-cli-and-wav-ingest.md) を参照してください。
 
 ## ライセンス
 

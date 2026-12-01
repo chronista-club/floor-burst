@@ -19,6 +19,16 @@ protocol "floor-burst" version="0.1.0" {
             returns "JoinReply" {
                 field "timeline" type="json"
                 field "slots" type="json"
+                field "history" type="json"
+            }
+        }
+
+        request "SetTimeline" description="Set performance Timeline and notify existing Viewers via reserved .timeline slot." {
+            field "tempo" type="json" required=#true
+            field "beat_origin" type="int" required=#true
+            field "time_origin_us" type="int" required=#true
+            returns "SetTimelineReply" {
+                field "ok" type="bool"
             }
         }
 

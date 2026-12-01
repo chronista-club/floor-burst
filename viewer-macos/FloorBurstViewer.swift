@@ -371,8 +371,22 @@ final class ViewerController: NSObject {
     }
 }
 
+// Memory: mem_1ChaRYA6npD2rGb3zUmGsi
+final class ViewerAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+}
+
+#if VIEWER_LIFECYCLE_TESTS
+let lifecycleDelegate: NSApplicationDelegate = ViewerAppDelegate()
+precondition(lifecycleDelegate.applicationShouldTerminateAfterLastWindowClosed?(NSApplication.shared) == true,
+             "Closing the last viewer window must terminate its process")
+#else
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
+let appDelegate = ViewerAppDelegate()
+app.delegate = appDelegate
 
 var snapshotArg: String? = nil
 var framesDirArg: String? = nil
@@ -411,3 +425,5 @@ DispatchQueue.global(qos: .userInteractive).async {
 }
 
 app.run()
+
+#endif

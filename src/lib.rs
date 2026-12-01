@@ -12,3 +12,5 @@ pub mod renderer;
 pub mod state;
 pub mod timeline;
 pub mod transport;
+
+pub mod wav;
