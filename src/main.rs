@@ -63,6 +63,9 @@ enum Command {
         /// 24-bit/48kHz 音声と 60fps 3D ウィンドウ映像を完全同期した MP4 動画として録画・書き出すパス
         #[arg(long)]
         record: Option<PathBuf>,
+        /// C キー押下時と同じ自分追従カメラ（follow-self [C]）視点で開始・録画する
+        #[arg(long, default_value_t = false)]
+        follow_self: bool,
     },
 }
 
@@ -490,6 +493,7 @@ async fn main() -> Result<()> {
         window: false,
         snapshot: None,
         record: None,
+        follow_self: false,
     }) {
         Command::Server { listen, bpm } => run_server(&listen, bpm).await?,
         Command::Feed(args) => run_feed(args).await?,
@@ -502,7 +506,20 @@ async fn main() -> Result<()> {
             window,
             snapshot,
             record,
-        } => run_demo(bpm, beats, club, swap_club, window, snapshot, record).await?,
+            follow_self,
+        } => {
+            run_demo(
+                bpm,
+                beats,
+                club,
+                swap_club,
+                window,
+                snapshot,
+                record,
+                follow_self,
+            )
+            .await?
+        }
     }
     Ok(())
 }
@@ -642,26 +659,39 @@ fn spawn_macos_3d_viewer(
 
 // Explicit demo fixtures, not network participants. Recording and live demo
 // use the same evaluated avatars as the interactive viewer.
+#[cfg(test)]
 fn demo_divers() -> Vec<floor_burst::presence::EvaluatedDiver> {
+    demo_divers_at(0.0)
+}
+
+fn demo_divers_at(beat: f64) -> Vec<floor_burst::presence::EvaluatedDiver> {
+    let t = beat * PI / 8.0;
+    let stage_focus = [0.25 * t.sin(), -2.2];
     [
-        (-1.5, 3.0, "#36d6ff"),
-        (0.0, 3.5, "#ff73c6"),
-        (1.5, 3.0, "#a4ff83"),
+        (-1.5 * t.cos(), 3.0 - 0.55 * t.sin(), "#36d6ff"),
+        (-0.9 * t.sin(), 3.5 + 0.75 * (1.0 - t.cos()), "#ff73c6"),
+        (1.5 * t.cos(), 3.0 + 0.55 * t.sin(), "#a4ff83"),
     ]
     .into_iter()
     .enumerate()
-    .map(|(i, (x, z, color))| floor_burst::presence::EvaluatedDiver {
-        diver_id: i as u64 + 1,
-        display_name: format!("demo-{:04}", i + 1),
-        identity_kind: "guest".into(),
-        pos: [x, 0., z],
-        yaw_deg: 0.,
-        color: color.into(),
-        is_self: i == 0,
+    .map(|(i, (x, z, color))| {
+        let dx = stage_focus[0] - x;
+        let dz = stage_focus[1] - z;
+        let yaw_deg = (-dx).atan2(-dz).to_degrees();
+        floor_burst::presence::EvaluatedDiver {
+            diver_id: i as u64 + 1,
+            display_name: format!("demo-{:04}", i + 1),
+            identity_kind: "guest".into(),
+            pos: [x, 0., z],
+            yaw_deg,
+            color: color.into(),
+            is_self: i == 0,
+        }
     })
     .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_demo(
     bpm: f64,
     total_beats: u32,
@@ -670,6 +700,7 @@ async fn run_demo(
     open_window: bool,
     snapshot: Option<PathBuf>,
     record_mp4: Option<PathBuf>,
+    follow_self: bool,
 ) -> Result<()> {
     let club_kdl = std::fs::read_to_string(&club_path)
         .with_context(|| format!("failed to read club KDL: {}", club_path.display()))?;
@@ -937,7 +968,8 @@ async fn run_demo(
 
             let mut scene_frame =
                 evaluate_scene(active_club, &timeline, frame_time_us, &frame_slots);
-            scene_frame.divers = demo_divers();
+            scene_frame.divers = demo_divers_at(scene_frame.beat.max(0.0));
+            scene_frame.follow_self = follow_self.then_some(true);
             if let Some((_, ref mut stdin)) = viewer_proc
                 && let Ok(line) = serde_json::to_string(&scene_frame)
             {
@@ -947,12 +979,17 @@ async fn run_demo(
 
             if beat_idx != last_logged_beat {
                 last_logged_beat = beat_idx;
+                let cam_label = if follow_self {
+                    "follow-self [C]"
+                } else {
+                    scene_frame.active_camera.id.as_str()
+                };
                 println!(
                     "🔊 [CoreAudio + 3D Recording] club='{}' (@{}) | beat {:.2} | cam='{}' | entities={}",
                     scene_frame.club_name,
                     scene_frame.owner,
                     scene_frame.beat + 1.0,
-                    scene_frame.active_camera.id,
+                    cam_label,
                     scene_frame.entities.len()
                 );
             }
@@ -1018,7 +1055,8 @@ async fn run_demo(
 
         while std::time::Instant::now() < deadline {
             let mut scene_frame = viewer.evaluate_current_scene(&initial_club);
-            scene_frame.divers = demo_divers();
+            scene_frame.divers = demo_divers_at(scene_frame.beat.max(0.0));
+            scene_frame.follow_self = follow_self.then_some(true);
             if let Some((_, ref mut stdin)) = viewer_proc
                 && let Ok(line) = serde_json::to_string(&scene_frame)
             {
@@ -1081,6 +1119,65 @@ mod tests {
             for other in &divers[i + 1..] {
                 assert_ne!(d.diver_id, other.diver_id);
                 assert_ne!(d.pos, other.pos);
+            }
+        }
+    }
+
+    // Memory: mem_1ChaorEGt2HqhwC65GagKc
+    #[test]
+    fn demo_cli_accepts_follow_self_and_animates_floor_divers_safely() {
+        let cli = Cli::try_parse_from(["floor-burst", "demo", "--follow-self", "--beats", "16"])
+            .expect("demo --follow-self should parse");
+        match cli.command {
+            Some(Command::Demo {
+                follow_self, beats, ..
+            }) => {
+                assert!(follow_self);
+                assert_eq!(beats, 16);
+            }
+            _ => panic!("expected Demo command"),
+        }
+
+        let start_self = demo_divers_at(0.0)
+            .into_iter()
+            .find(|d| d.is_self)
+            .expect("self diver at beat 0");
+        let mid_self = demo_divers_at(4.0)
+            .into_iter()
+            .find(|d| d.is_self)
+            .expect("self diver at beat 4");
+        assert_ne!(
+            start_self.pos, mid_self.pos,
+            "self diver should glide across the floor as beats advance"
+        );
+
+        for step in 0..=64 {
+            let beat = (step as f64) * 0.25;
+            let divers = demo_divers_at(beat);
+            assert_eq!(divers.len(), 3);
+            assert_eq!(divers.iter().filter(|d| d.is_self).count(), 1);
+            for (i, d) in divers.iter().enumerate() {
+                assert!(floor_burst::presence::valid_pose(
+                    d.pos.map(|v| v as f32),
+                    d.yaw_deg as f32
+                ));
+                assert!(
+                    d.pos[2] >= 2.2,
+                    "diver {} z={} must stay clear of starlight-arena center-stage (z <= 1.1)",
+                    d.display_name,
+                    d.pos[2]
+                );
+                for other in &divers[i + 1..] {
+                    let dx = d.pos[0] - other.pos[0];
+                    let dz = d.pos[2] - other.pos[2];
+                    let dist = (dx * dx + dz * dz).sqrt();
+                    assert!(
+                        dist >= 1.0,
+                        "divers collided at beat {beat}: {} vs {} dist={dist}",
+                        d.display_name,
+                        other.display_name
+                    );
+                }
             }
         }
     }
