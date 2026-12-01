@@ -26,6 +26,7 @@ fn independent_commands_expose_the_live_options_and_demo_stays_compatible() {
                 "--mute",
                 "--latency-ms",
                 "--duration-secs",
+                "--name",
             ],
         ),
         (
@@ -195,14 +196,54 @@ mod live {
     async fn two_mute_view_processes_exit_after_duration_without_audio_device() {
         let server = BurstServer::start("127.0.0.1:0", timeline()).await.unwrap();
         let addr = server.local_addr().to_string();
+        let observer = BurstViewer::join(server.local_addr(), 0).await.unwrap();
         let first = command()
-            .args(["view", "--connect", &addr, "--mute", "--duration-secs", "1"])
+            .args([
+                "view",
+                "--connect",
+                &addr,
+                "--mute",
+                "--duration-secs",
+                "1",
+                "--name",
+                "cli-mako",
+            ])
             .spawn()
             .unwrap();
         let second = command()
-            .args(["view", "--connect", &addr, "--mute", "--duration-secs", "1"])
+            .args([
+                "view",
+                "--connect",
+                &addr,
+                "--mute",
+                "--duration-secs",
+                "1",
+                "--name",
+                "cli-friend",
+            ])
             .spawn()
             .unwrap();
+        let club = floor_burst::club::ClubBlueprint::parse_kdl(include_str!(
+            "../clubs/underground-floor.kdl"
+        ))
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let names: Vec<_> = observer
+                    .evaluate_current_scene(&club)
+                    .divers
+                    .into_iter()
+                    .map(|d| d.display_name)
+                    .collect();
+                if names.iter().any(|n| n == "cli-mako") && names.iter().any(|n| n == "cli-friend")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("CLI --name reaches the shared roster");
         for child in [first, second] {
             let result = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
                 .await
@@ -217,6 +258,7 @@ mod live {
             assert!(output.contains("mute"), "{output}");
             assert!(output.contains("mako-underground"), "{output}");
         }
+        observer.close().await;
         server.shutdown().await;
     }
 }

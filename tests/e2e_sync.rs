@@ -451,6 +451,7 @@ async fn e2e_late_join_wav_replays_cache_then_live_with_identical_audio_and_scen
             first.render_coreaudio_frame(1_040_000, 0, &mut []);
             if first.timeline() == timeline
                 && first.current_state().contains_key(CLUB_BLUEPRINT_SLOT)
+                && first.evaluate_current_scene(&fallback).divers.len() == 2
             {
                 break;
             }
@@ -477,12 +478,32 @@ async fn e2e_late_join_wav_replays_cache_then_live_with_identical_audio_and_scen
             .map(|&s| s24_to_f32(s))
             .collect();
         assert_eq!(a, expected);
-        let scene = first.evaluate_current_scene(&fallback);
+        let mut scene = first.evaluate_current_scene(&fallback);
+        let mut late_scene = late.evaluate_current_scene(&fallback);
+        // Viewer-local identity is deliberately different; the shared scene and
+        // every Diver's identity/pose/color must still agree.
         assert_eq!(
-            scene,
-            late.evaluate_current_scene(&fallback),
-            "scene mismatch at chunk {i}"
+            scene
+                .divers
+                .iter()
+                .filter(|d| d.is_self)
+                .map(|d| d.diver_id)
+                .collect::<Vec<_>>(),
+            vec![first.self_diver_id()]
         );
+        assert_eq!(
+            late_scene
+                .divers
+                .iter()
+                .filter(|d| d.is_self)
+                .map(|d| d.diver_id)
+                .collect::<Vec<_>>(),
+            vec![late.self_diver_id()]
+        );
+        for diver in scene.divers.iter_mut().chain(late_scene.divers.iter_mut()) {
+            diver.is_self = false;
+        }
+        assert_eq!(scene, late_scene, "shared scene mismatch at chunk {i}");
         assert_eq!(scene.club_name, "starlight-arena");
         let intensity = first.current_state()["stage"].value["intensity"]
             .as_f64()

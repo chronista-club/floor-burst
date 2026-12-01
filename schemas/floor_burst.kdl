@@ -8,15 +8,20 @@
 //    途中入場時の最新スナップショット（`JoinReply`）＋ 時刻付き空間状態変動（`TimedSlotUpdate`）
 // 2. Audio Lane (`burst.audio.feed`, Reliable QUIC Stream):
 //    自己記述ヘッダ付き 24-bit / 48kHz PCM `AudioChunk` の生バイナリストリーム（欠落ゼロ）
-// 3. Floor Presence Lane（将来拡張: Unreliable QUIC Datagram）:
+// 3. Floor Presence Lane（ Unreliable QUIC Datagram）:
 //    フロアに入る観客の位置・姿勢同期
 
 protocol "floor-burst" version="0.1.0" {
     namespace "club.chronista.floor_burst"
 
     channel "burst.control" from="client" lifetime="persistent" {
-        request "Join" description="Enter the field as a Viewer. Opens burst.state.feed and burst.audio.feed reliable streams and returns current Timeline + state snapshot." {
+        request "Join" description="Enter the field as a Viewer. Opens burst.state.feed and burst.audio.feed reliable streams and returns Timeline, state snapshot, private presence session and current Diver roster." {
+            field "display_name" type="string"
             returns "JoinReply" {
+                field "self_diver_id" type="int"
+                field "presence_token" type="int"
+                field "presence_rev" type="int"
+                field "divers" type="json"
                 field "timeline" type="json"
                 field "slots" type="json"
                 field "history" type="json"
@@ -50,7 +55,7 @@ protocol "floor-burst" version="0.1.0" {
     }
 
     channel "burst.state.feed" from="server" lifetime="persistent" {
-        // Server -> Viewer: Reliable timed state update (TimedSlotUpdate)
+        // Server -> Viewer: TimedSlotUpdate; reserved .presence carries an immediate revisioned Diver roster
         event "StateUpdate" {
             field "slot" type="string" required=#true
             field "entry" type="json" required=#true
@@ -61,6 +66,21 @@ protocol "floor-burst" version="0.1.0" {
         // Server -> Viewer: Reliable raw binary AudioChunk stream
         event "AudioChunkRaw" {
             field "payload" type="bytes" required=#true
+        }
+    }
+    channel "burst.presence.dg" from="client" lifetime="persistent" backend="datagram" channel_id=1 {
+        event "PresenceMoveDatagram" {
+            field "diver_id" type="int" required=#true
+            field "presence_token" type="int" required=#true
+            field "seq" type="int" required=#true
+            field "pos" type="json" required=#true
+            field "yaw_deg" type="float" required=#true
+        }
+        event "PresenceBroadcast" {
+            field "diver_id" type="int" required=#true
+            field "seq" type="int" required=#true
+            field "pos" type="json" required=#true
+            field "yaw_deg" type="float" required=#true
         }
     }
 }
