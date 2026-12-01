@@ -43,6 +43,9 @@ cargo run -- demo --window --beats 8 --club clubs/underground-floor.kdl --swap-c
 
 # 60fps 3D 映像（HUD 付き）と 24-bit/48kHz 由来オーディオを完全同期した MP4 動画に録画
 cargo run -- demo --window --beats 16 --club clubs/underground-floor.kdl --swap-club clubs/live-arena.kdl --record floor-burst-demo.mp4
+
+# C キー押下時と同じ自分追従視点（follow-self [C]）で MP4 動画に録画
+cargo run -- demo --window --follow-self --beats 16 --club clubs/underground-floor.kdl --swap-club clubs/live-arena.kdl --record floor-burst-follow-cam.mp4
 ```
 
 実行すると Mac のデフォルト出力デバイス（スピーカー／ヘッドホン）から音が鳴り、`AudioTimeStamp.mHostTime + outputLatency` から算出された `playhead_time_us` が各拍に到達した瞬間に空間状態・照明・カメラアングル（`wide` → `orbit` → `drop-closeup`）および `.club` 空間全体が同期発火します。

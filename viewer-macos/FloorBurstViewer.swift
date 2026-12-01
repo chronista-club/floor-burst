@@ -81,9 +81,14 @@ struct EvaluatedSceneFrame: Decodable {
     let active_camera: EvaluatedCamera
     let entities: [EvaluatedEntity]
     let divers: [EvaluatedDiver]?
+    let follow_self: Bool?
 }
 
-// Memory: mem_1Chabj6D7EXF5maDguFD2U
+// Memory: mem_1Chabj6D7EXF5maDguFD2U, mem_1ChaorEGt2HqhwC65GagKc
+func effectiveFieldOfView(stageFov: Double, followSelf: Bool) -> CGFloat {
+    followSelf ? 55.0 : CGFloat(stageFov)
+}
+
 struct MoveEvent: Encodable {
     let kind = "move"
     let pos: [Double]
@@ -93,16 +98,31 @@ struct MoveEvent: Encodable {
 
 struct DiverControls {
     var followSelf = false
+    var hasLocalInput = false
+    var hasLocalCameraToggle = false
     var position: SIMD3<Double>?
     var yaw = 0.0
     var held = Set<UInt16>()
     static let movementKeys: Set<UInt16> = [0, 1, 2, 13, 123, 124, 125, 126]
+    mutating func syncFrame(own: EvaluatedDiver?, frameFollowSelf: Bool?) {
+        if !hasLocalCameraToggle, let follow = frameFollowSelf {
+            followSelf = follow
+        }
+        if let own = own, own.pos.count == 3, position == nil || !hasLocalInput {
+            position = SIMD3(own.pos[0], own.pos[1], own.pos[2])
+            yaw = own.yaw_deg
+        }
+    }
     mutating func keyDown(_ code: UInt16, repeatKey: Bool) -> Bool {
         if code == 8 {
-            if !repeatKey { followSelf.toggle() }
+            if !repeatKey {
+                hasLocalCameraToggle = true
+                followSelf.toggle()
+            }
             return true
         }
         guard Self.movementKeys.contains(code) else { return false }
+        hasLocalInput = true
         held.insert(code)
         return true
     }
@@ -301,11 +321,9 @@ final class ViewerController: NSObject {
         lastFrameTime = now
         framesReceived += 1
         let divers = frame.divers ?? []
-        if let own = divers.first(where: { $0.is_self }), own.pos.count == 3, scnView.controls.position == nil {
-            scnView.controls.position = SIMD3(own.pos[0], own.pos[1], own.pos[2])
-            scnView.controls.yaw = own.yaw_deg
-        }
-        let movement = scnView.controls.step(dt)
+        scnView.controls.syncFrame(own: divers.first(where: { $0.is_self }), frameFollowSelf: frame.follow_self)
+        let frameDt = (framesDir != nil) ? (1.0 / 60.0) : dt
+        let movement = scnView.controls.step(frameDt)
         // Repeat the last pose at 10 Hz so losing the final unreliable packet
         // cannot leave other viewers permanently short of the stopping position.
         if let p = scnView.controls.position, movement != nil || now - lastPoseTime >= 0.1 {
@@ -394,14 +412,14 @@ final class ViewerController: NSObject {
                 let yaw = scnView.controls.yaw * Double.pi / 180
                 let behind = SIMD3(sin(yaw)*4.2, 2.2, cos(yaw)*4.2)
                 let target = own + SIMD3(-sin(yaw)*1.2, 0.5, -cos(yaw)*1.2)
-                let alpha = Float(1 - exp(-dt * 8))
+                let alpha: Float = (framesReceived == 1) ? 1.0 : Float(1 - exp(-frameDt * 8))
                 cameraNode.simdPosition += (SIMD3<Float>(own + behind) - cameraNode.simdPosition) * alpha
                 lookAtNode.simdPosition += (SIMD3<Float>(target) - lookAtNode.simdPosition) * alpha
             } else {
                 cameraNode.position = SCNVector3(cam.pos[0], cam.pos[1], cam.pos[2])
                 lookAtNode.position = SCNVector3(cam.target[0], cam.target[1], cam.target[2])
             }
-            cameraNode.camera?.fieldOfView = CGFloat(cam.fov)
+            cameraNode.camera?.fieldOfView = effectiveFieldOfView(stageFov: cam.fov, followSelf: scnView.controls.followSelf)
         }
 
         // Update each entity's transform, color, light, and Metal shader uniforms
@@ -541,9 +559,12 @@ final class ViewerController: NSObject {
             frame.beat + 1.0,
             scnView.controls.followSelf ? "follow-self [C]" : "\(frame.active_camera.id) [C]"
         )
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 13.5, weight: .bold),
-            .foregroundColor: NSColor(calibratedRed: 0.92, green: 0.97, blue: 1.0, alpha: 1.0)
+            .font: NSFont.monospacedSystemFont(ofSize: 12.2, weight: .bold),
+            .foregroundColor: NSColor(calibratedRed: 0.92, green: 0.97, blue: 1.0, alpha: 1.0),
+            .paragraphStyle: paragraph
         ]
         let textRect = NSRect(x: 34, y: targetSize.height - 46, width: targetSize.width - 68, height: 22)
         (hudText as NSString).draw(in: textRect, withAttributes: attrs)
@@ -599,6 +620,27 @@ precondition(invalidMesh.geometry() == nil, "invalid mesh indices are rejected")
 let lifecycleDelegate: NSApplicationDelegate = ViewerAppDelegate()
 precondition(lifecycleDelegate.applicationShouldTerminateAfterLastWindowClosed?(NSApplication.shared) == true,
              "Closing the last viewer window must terminate its process")
+var frameDriven = DiverControls()
+let ownBeat0 = EvaluatedDiver(diver_id: 1, display_name: "demo-0001", identity_kind: "guest", pos: [-1.5, 0, 3.0], yaw_deg: -16, color: "#36d6ff", is_self: true)
+let ownBeat4 = EvaluatedDiver(diver_id: 1, display_name: "demo-0001", identity_kind: "guest", pos: [0.0, 0, 2.5], yaw_deg: -3, color: "#36d6ff", is_self: true)
+frameDriven.syncFrame(own: ownBeat0, frameFollowSelf: true)
+precondition(frameDriven.followSelf && frameDriven.position == SIMD3(-1.5, 0, 3.0) && frameDriven.yaw == -16, "frame-driven followSelf and pose initialize")
+frameDriven.syncFrame(own: ownBeat4, frameFollowSelf: true)
+precondition(frameDriven.position == SIMD3(0.0, 0, 2.5) && frameDriven.yaw == -3, "non-interactive recording updates self pose every frame")
+_ = frameDriven.keyDown(8, repeatKey: false)
+precondition(!frameDriven.followSelf, "manual C overrides frame-driven followSelf")
+frameDriven.syncFrame(own: ownBeat0, frameFollowSelf: true)
+precondition(!frameDriven.followSelf, "manual C choice is preserved across subsequent frames")
+_ = frameDriven.keyDown(13, repeatKey: false)
+_ = frameDriven.step(0.1)
+let localPosAfterStep = frameDriven.position!
+frameDriven.syncFrame(own: ownBeat0, frameFollowSelf: nil)
+precondition(frameDriven.position == localPosAfterStep, "local WASD pose is never overwritten by echoed server pose")
+precondition(effectiveFieldOfView(stageFov: 38.0, followSelf: true) == 55.0, "Follow-Self keeps steady 55 deg FOV")
+precondition(effectiveFieldOfView(stageFov: 38.0, followSelf: false) == 38.0, "Stage camera preserves blueprint FOV")
+let longestHud = "FLOOR-BURST  |  CLUB: starlight-arena (@knight-order)  |  BEAT: 16.00  |  CAM: follow-self [C]  |  24-bit / 48kHz CoreAudio Sync" as NSString
+let hudWidth = longestHud.size(withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: 12.2, weight: .bold)]).width
+precondition(hudWidth <= 1120 - 68, "HUD banner fits on a single line without wrapping")
 print("Viewer contract tests passed: controls, geometry normals, and lifecycle")
 #else
 let app = NSApplication.shared

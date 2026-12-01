@@ -133,6 +133,8 @@ pub struct EvaluatedEntity {
 pub struct EvaluatedSceneFrame {
     #[serde(default)]
     pub divers: Vec<crate::presence::EvaluatedDiver>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_self: Option<bool>,
     pub club_name: String,
     pub owner: String,
     pub ambient: AmbientSpec,
@@ -423,6 +425,7 @@ pub fn evaluate_scene(
 
     EvaluatedSceneFrame {
         divers: vec![],
+        follow_self: None,
         club_name: blueprint.name.clone(),
         owner: blueprint.owner.clone(),
         ambient: blueprint.ambient.clone(),
@@ -565,5 +568,24 @@ mod tests {
         assert_eq!(frame_a.club_name, "starlight-arena");
         assert!(frame_u.entities.iter().any(|e| e.id == "dj-monolith"));
         assert!(frame_a.entities.iter().any(|e| e.id == "star-crest"));
+    }
+
+    // Memory: mem_1ChaorEGt2HqhwC65GagKc
+    #[test]
+    fn evaluated_scene_frame_omits_follow_self_by_default_and_serializes_when_set() {
+        let bp = ClubBlueprint::parse_kdl(SAMPLE_UNDERGROUND_KDL).unwrap();
+        let timeline = Timeline {
+            tempo: Tempo::from_bpm(128.0),
+            beat_origin: Beats(0),
+            time_origin_us: TimeUs(1_000_000),
+        };
+        let mut frame = evaluate_scene(&bp, &timeline, TimeUs(1_000_000), &BTreeMap::new());
+        assert_eq!(frame.follow_self, None);
+        let default_json = serde_json::to_value(&frame).unwrap();
+        assert!(default_json.get("follow_self").is_none());
+
+        frame.follow_self = Some(true);
+        let follow_json = serde_json::to_value(&frame).unwrap();
+        assert_eq!(follow_json.get("follow_self"), Some(&json!(true)));
     }
 }
