@@ -131,6 +131,8 @@ pub struct EvaluatedEntity {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EvaluatedSceneFrame {
+    #[serde(default)]
+    pub divers: Vec<crate::presence::EvaluatedDiver>,
     pub club_name: String,
     pub owner: String,
     pub ambient: AmbientSpec,
@@ -420,6 +422,7 @@ pub fn evaluate_scene(
     }
 
     EvaluatedSceneFrame {
+        divers: vec![],
         club_name: blueprint.name.clone(),
         owner: blueprint.owner.clone(),
         ambient: blueprint.ambient.clone(),

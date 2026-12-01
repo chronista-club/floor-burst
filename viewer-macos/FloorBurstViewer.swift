@@ -9,6 +9,7 @@ import Foundation
 import ModelIO
 import SceneKit
 import SceneKit.ModelIO
+import simd
 
 struct AmbientSpec: Decodable {
     let color: String
@@ -38,6 +39,38 @@ struct EvaluatedEntity: Decodable {
     let light_intensity: Double
 }
 
+struct EvaluatedDiver: Decodable {
+    let diver_id: UInt64
+    let display_name: String
+    let identity_kind: String
+    let pos: [Double]
+    let yaw_deg: Double
+    let color: String
+    let is_self: Bool
+}
+
+struct AvatarMesh: Decodable {
+    let vertices: [[Double]]
+    let normals: [[Double]]
+    let indices: [UInt32]
+
+    func geometry() -> SCNGeometry? {
+        guard !vertices.isEmpty, vertices.count == normals.count, indices.count % 3 == 0,
+              vertices.allSatisfy({ $0.count == 3 && $0.allSatisfy(\.isFinite) }),
+              normals.allSatisfy({ $0.count == 3 && $0.allSatisfy(\.isFinite) }),
+              indices.allSatisfy({ Int($0) < vertices.count }) else { return nil }
+        let positions = vertices.map { SCNVector3($0[0], $0[1], $0[2]) }
+        let directions = normals.map { SCNVector3($0[0], $0[1], $0[2]) }
+        return SCNGeometry(sources: [SCNGeometrySource(vertices: positions), SCNGeometrySource(normals: directions)],
+                           elements: [SCNGeometryElement(indices: indices, primitiveType: .triangles)])
+    }
+}
+
+struct AvatarMeshMessage: Decodable {
+    let kind: String
+    let mesh: AvatarMesh
+}
+
 struct EvaluatedSceneFrame: Decodable {
     let club_name: String
     let owner: String
@@ -47,6 +80,53 @@ struct EvaluatedSceneFrame: Decodable {
     let beat_phase: Double
     let active_camera: EvaluatedCamera
     let entities: [EvaluatedEntity]
+    let divers: [EvaluatedDiver]?
+}
+
+// Memory: mem_1Chabj6D7EXF5maDguFD2U
+struct MoveEvent: Encodable {
+    let kind = "move"
+    let pos: [Double]
+    let yaw_deg: Double
+    enum CodingKeys: String, CodingKey { case kind, pos, yaw_deg }
+}
+
+struct DiverControls {
+    var followSelf = false
+    var position: SIMD3<Double>?
+    var yaw = 0.0
+    var held = Set<UInt16>()
+    static let movementKeys: Set<UInt16> = [0, 1, 2, 13, 123, 124, 125, 126]
+    mutating func keyDown(_ code: UInt16, repeatKey: Bool) -> Bool {
+        if code == 8 {
+            if !repeatKey { followSelf.toggle() }
+            return true
+        }
+        guard Self.movementKeys.contains(code) else { return false }
+        held.insert(code)
+        return true
+    }
+    mutating func keyUp(_ code: UInt16) -> Bool {
+        held.remove(code)
+        return Self.movementKeys.contains(code) || code == 8
+    }
+    mutating func step(_ seconds: Double) -> MoveEvent? {
+        guard var p = position else { return nil }
+        let dx = (held.contains(2) || held.contains(124) ? 1.0 : 0.0) - (held.contains(0) || held.contains(123) ? 1.0 : 0.0)
+        let dz = (held.contains(1) || held.contains(125) ? 1.0 : 0.0) - (held.contains(13) || held.contains(126) ? 1.0 : 0.0)
+        let distance = sqrt(dx*dx + dz*dz)
+        guard distance > 0 else { return nil }
+        let dt = min(max(seconds, 0), 0.1)
+        p += SIMD3(dx/distance, 0, dz/distance) * (2.4 * dt)
+        p.x = min(max(p.x, -20), 20)
+        p.z = min(max(p.z, -20), 20)
+        let targetYaw = atan2(-dx, -dz) * 180 / Double.pi
+        let delta = atan2(sin((targetYaw-yaw)*Double.pi/180), cos((targetYaw-yaw)*Double.pi/180)) * 180 / Double.pi
+        yaw += delta * (1 - exp(-dt * 14))
+        yaw = atan2(sin(yaw*Double.pi/180), cos(yaw*Double.pi/180)) * 180 / Double.pi
+        position = p
+        return MoveEvent(pos: [p.x, 0, p.z], yaw_deg: yaw)
+    }
 }
 
 func colorFromHex(_ hex: String) -> NSColor {
@@ -62,13 +142,36 @@ func colorFromHex(_ hex: String) -> NSColor {
     return NSColor(calibratedRed: r, green: g, blue: b, alpha: 1.0)
 }
 
+final class FloorView: SCNView {
+    var controls = DiverControls()
+    override var acceptsFirstResponder: Bool { true }
+    override func keyDown(with event: NSEvent) {
+        if !event.modifierFlags.contains(.command), controls.keyDown(event.keyCode, repeatKey: event.isARepeat) { return }
+        super.keyDown(with: event)
+    }
+    override func keyUp(with event: NSEvent) {
+        if controls.keyUp(event.keyCode) { return }
+        super.keyUp(with: event)
+    }
+    override func resignFirstResponder() -> Bool {
+        controls.held.removeAll()
+        return super.resignFirstResponder()
+    }
+}
+
 final class ViewerController: NSObject {
     let window: NSWindow
-    let scnView: SCNView
+    let scnView: FloorView
     let scene: SCNScene
     let cameraNode: SCNNode
     let lookAtNode: SCNNode
     let hudLabel: NSTextField
+
+    var avatarGeometry: SCNGeometry?
+    var diverNodes: [UInt64: SCNNode] = [:]
+    var lastFrameTime = ProcessInfo.processInfo.systemUptime
+    var lastPoseTime = 0.0
+    var focusObserver: NSObjectProtocol?
 
     var currentClubName: String = ""
     var entityNodes: [String: SCNNode] = [:]
@@ -93,7 +196,7 @@ final class ViewerController: NSObject {
         window.title = "floor-burst — Pluggable Club 3D Viewer (24-bit / 48kHz CoreAudio Sync)"
         window.backgroundColor = NSColor(calibratedRed: 0.02, green: 0.03, blue: 0.07, alpha: 1.0)
 
-        scnView = SCNView(frame: rect)
+        scnView = FloorView(frame: rect)
         scnView.autoresizingMask = [.width, .height]
         scnView.antialiasingMode = .multisampling4X
         scnView.preferredFramesPerSecond = 60
@@ -150,6 +253,10 @@ final class ViewerController: NSObject {
 
         window.contentView = scnView
         window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(scnView)
+        focusObserver = NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { [weak self] _ in
+            self?.scnView.controls.held.removeAll()
+        }
         NSApplication.shared.activate(ignoringOtherApps: true)
     }
 
@@ -189,7 +296,27 @@ final class ViewerController: NSObject {
     }
 
     func applyFrame(_ frame: EvaluatedSceneFrame) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let dt = min(max(now - lastFrameTime, 0), 0.1)
+        lastFrameTime = now
         framesReceived += 1
+        let divers = frame.divers ?? []
+        if let own = divers.first(where: { $0.is_self }), own.pos.count == 3, scnView.controls.position == nil {
+            scnView.controls.position = SIMD3(own.pos[0], own.pos[1], own.pos[2])
+            scnView.controls.yaw = own.yaw_deg
+        }
+        let movement = scnView.controls.step(dt)
+        // Repeat the last pose at 10 Hz so losing the final unreliable packet
+        // cannot leave other viewers permanently short of the stopping position.
+        if let p = scnView.controls.position, movement != nil || now - lastPoseTime >= 0.1 {
+            let event = movement ?? MoveEvent(pos: [p.x, 0, p.z], yaw_deg: scnView.controls.yaw)
+            if let data = try? JSONEncoder().encode(event), let line = String(data: data, encoding: .utf8) {
+                print(line)
+                fflush(stdout)
+                lastPoseTime = now
+            }
+        }
+        updateDivers(divers, beatPhase: frame.beat_phase)
         let bg = colorFromHex(frame.ambient.color)
         scene.background.contents = bg
         window.title = "floor-burst — Club: \(frame.club_name) (Owner: \(frame.owner)) | Beat \(String(format: "%.2f", frame.beat))"
@@ -199,7 +326,7 @@ final class ViewerController: NSObject {
             frame.owner,
             frame.beat,
             frame.beat_phase,
-            frame.active_camera.id,
+            scnView.controls.followSelf ? "follow-self [Follow | Press C]" : "\(frame.active_camera.id) [Stage | Press C]",
             frame.playhead_time_us
         )
 
@@ -263,8 +390,17 @@ final class ViewerController: NSObject {
         // Update camera rig at playhead_time_us
         let cam = frame.active_camera
         if cam.pos.count >= 3 && cam.target.count >= 3 {
-            cameraNode.position = SCNVector3(cam.pos[0], cam.pos[1], cam.pos[2])
-            lookAtNode.position = SCNVector3(cam.target[0], cam.target[1], cam.target[2])
+            if scnView.controls.followSelf, let own = scnView.controls.position {
+                let yaw = scnView.controls.yaw * Double.pi / 180
+                let behind = SIMD3(sin(yaw)*4.2, 2.2, cos(yaw)*4.2)
+                let target = own + SIMD3(-sin(yaw)*1.2, 0.5, -cos(yaw)*1.2)
+                let alpha = Float(1 - exp(-dt * 8))
+                cameraNode.simdPosition += (SIMD3<Float>(own + behind) - cameraNode.simdPosition) * alpha
+                lookAtNode.simdPosition += (SIMD3<Float>(target) - lookAtNode.simdPosition) * alpha
+            } else {
+                cameraNode.position = SCNVector3(cam.pos[0], cam.pos[1], cam.pos[2])
+                lookAtNode.position = SCNVector3(cam.target[0], cam.target[1], cam.target[2])
+            }
             cameraNode.camera?.fieldOfView = CGFloat(cam.fov)
         }
 
@@ -324,6 +460,57 @@ final class ViewerController: NSObject {
         }
     }
 
+    func updateDivers(_ divers: [EvaluatedDiver], beatPhase: Double) {
+        let incoming = Set(divers.map { $0.diver_id })
+        for id in Array(diverNodes.keys) where !incoming.contains(id) {
+            diverNodes.removeValue(forKey: id)?.removeFromParentNode()
+        }
+        guard let geometry = avatarGeometry else { return }
+        for diver in divers where diver.pos.count == 3 {
+            let root: SCNNode
+            if let existing = diverNodes[diver.diver_id] { root = existing }
+            else {
+                root = SCNNode()
+                let body = SCNNode(geometry: geometry.copy() as? SCNGeometry)
+                body.name = "body"
+                let material = SCNMaterial()
+                material.lightingModel = .physicallyBased
+                let avatarColor = colorFromHex(diver.color)
+                material.diffuse.contents = avatarColor
+                // SceneKit emission intensity comes from RGB, not alpha.
+                material.emission.contents = NSColor(calibratedRed: avatarColor.redComponent * 0.08,
+                                                     green: avatarColor.greenComponent * 0.08,
+                                                     blue: avatarColor.blueComponent * 0.08, alpha: 1)
+                material.metalness.contents = 0.58
+                material.roughness.contents = 0.22
+                body.geometry?.materials = [material]
+                root.addChildNode(body)
+
+                let text = SCNText(string: diver.display_name, extrusionDepth: 0.002)
+                text.font = NSFont.systemFont(ofSize: 12, weight: diver.is_self ? .bold : .medium)
+                text.flatness = 0.25
+                let labelMaterial = SCNMaterial()
+                labelMaterial.diffuse.contents = NSColor.white
+                labelMaterial.emission.contents = NSColor(white: 0.45, alpha: 1)
+                labelMaterial.lightingModel = .constant
+                text.materials = [labelMaterial]
+                let label = SCNNode(geometry: text)
+                let bounds = text.boundingBox
+                label.pivot = SCNMatrix4MakeTranslation((bounds.max.x + bounds.min.x)/2, bounds.min.y, 0)
+                label.scale = SCNVector3(0.018, 0.018, 0.018)
+                label.position = SCNVector3(0, 0.72, 0)
+                label.constraints = [SCNBillboardConstraint()]
+                root.addChildNode(label)
+                scene.rootNode.addChildNode(root)
+                diverNodes[diver.diver_id] = root
+            }
+            let p = diver.is_self ? (scnView.controls.position ?? SIMD3(diver.pos[0], diver.pos[1], diver.pos[2])) : SIMD3(diver.pos[0], diver.pos[1], diver.pos[2])
+            root.position = SCNVector3(p.x, p.y + 0.46 + 0.045 * sin(beatPhase * 2 * Double.pi), p.z)
+            let yaw = diver.is_self ? scnView.controls.yaw : diver.yaw_deg
+            root.childNode(withName: "body", recursively: false)?.eulerAngles.y = CGFloat(yaw * Double.pi / 180)
+        }
+    }
+
     func renderSnapshotWithHUD(frame: EvaluatedSceneFrame) -> Data? {
         let snap = scnView.snapshot()
         let targetSize = NSSize(width: 1120, height: 720)
@@ -352,7 +539,7 @@ final class ViewerController: NSObject {
             frame.club_name,
             frame.owner,
             frame.beat + 1.0,
-            frame.active_camera.id
+            scnView.controls.followSelf ? "follow-self [C]" : "\(frame.active_camera.id) [C]"
         )
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedSystemFont(ofSize: 13.5, weight: .bold),
@@ -371,8 +558,53 @@ final class ViewerController: NSObject {
     }
 }
 
+// Memory: mem_1ChaRYA6npD2rGb3zUmGsi
+final class ViewerAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+}
+
+#if VIEWER_LIFECYCLE_TESTS
+var controls = DiverControls()
+precondition(controls.keyDown(8, repeatKey: false) && controls.followSelf, "C toggles Follow Self")
+_ = controls.keyDown(8, repeatKey: true)
+precondition(controls.followSelf, "C auto-repeat must not toggle repeatedly")
+_ = controls.keyDown(8, repeatKey: false)
+precondition(!controls.followSelf, "C returns to Stage")
+controls.position = SIMD3(0, 0, 3)
+precondition(controls.keyDown(13, repeatKey: false), "W is consumed without beeping")
+let forwardMove = controls.step(0.1)!
+precondition(abs(forwardMove.pos[2] - 2.76) < 1e-9, "W moves toward stage -Z")
+_ = controls.keyUp(13)
+precondition(controls.step(0.1) == nil, "keyup stops movement")
+_ = controls.keyDown(126, repeatKey: false)
+_ = controls.keyDown(124, repeatKey: false)
+let beforeDiagonal = controls.position!
+_ = controls.step(0.1)
+precondition(abs(simd_length(controls.position! - beforeDiagonal) - 0.24) < 1e-9, "diagonal speed is normalized")
+controls.position = SIMD3(20, 0, -20)
+_ = controls.step(0.1)
+precondition(controls.position!.x <= 20 && controls.position!.z >= -20, "floor bounds")
+precondition(!controls.keyDown(99, repeatKey: false), "unhandled keys keep platform behavior")
+let moveData = try JSONEncoder().encode(forwardMove)
+let moveJSON = try JSONSerialization.jsonObject(with: moveData) as! [String: Any]
+precondition(moveJSON["kind"] as? String == "move", "stdout protocol has a move discriminator")
+let meshFixture = AvatarMesh(vertices: [[0,0,0],[1,0,0],[0,1,0]], normals: [[0,0,1],[0,0,1],[0,0,1]], indices: [0,1,2])
+let smoothGeometry = meshFixture.geometry()!
+precondition(smoothGeometry.sources(for: .normal).first?.vectorCount == 3, "explicit smooth normals reach SceneKit")
+precondition(smoothGeometry.elements.first?.primitiveCount == 1, "triangle indices reach SceneKit")
+let invalidMesh = AvatarMesh(vertices: [[0,0,0]], normals: [[0,0,1]], indices: [0,1,2])
+precondition(invalidMesh.geometry() == nil, "invalid mesh indices are rejected")
+let lifecycleDelegate: NSApplicationDelegate = ViewerAppDelegate()
+precondition(lifecycleDelegate.applicationShouldTerminateAfterLastWindowClosed?(NSApplication.shared) == true,
+             "Closing the last viewer window must terminate its process")
+print("Viewer contract tests passed: controls, geometry normals, and lifecycle")
+#else
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
+let appDelegate = ViewerAppDelegate()
+app.delegate = appDelegate
 
 var snapshotArg: String? = nil
 var framesDirArg: String? = nil
@@ -398,10 +630,11 @@ DispatchQueue.global(qos: .userInteractive).async {
             }
             return
         }
-        if let data = trimmed.data(using: .utf8),
-           let frame = try? decoder.decode(EvaluatedSceneFrame.self, from: data) {
-            DispatchQueue.main.async {
-                controller.applyFrame(frame)
+        if let data = trimmed.data(using: .utf8) {
+            if let message = try? decoder.decode(AvatarMeshMessage.self, from: data), message.kind == "avatar_mesh" {
+                DispatchQueue.main.async { controller.avatarGeometry = message.mesh.geometry() }
+            } else if let frame = try? decoder.decode(EvaluatedSceneFrame.self, from: data) {
+                DispatchQueue.main.async { controller.applyFrame(frame) }
             }
         }
     }
@@ -411,3 +644,5 @@ DispatchQueue.global(qos: .userInteractive).async {
 }
 
 app.run()
+
+#endif

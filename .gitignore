@@ -10,3 +10,6 @@
 
 # Recorded Demo Videos
 *.mp4
+
+# Local verification artifacts
+/artifacts/
