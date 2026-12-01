@@ -1,6 +1,6 @@
 # 04. Datagram Presence と Rounded Tetra Avatar
 
-> **Status**: Draft
+> **Status**: Active
 > **Related**: spec 04、design 01・03、`mem_1Chabj6D7EXF5maDguFD2U`
 > **対象**: `src/presence.rs`, `src/avatar.rs`, `src/transport.rs`, `src/main.rs`, `viewer-macos/FloorBurstViewer.swift`
 
@@ -43,3 +43,4 @@ Swift は自機をローカル予測表示し、他機は Rust の補間結果�
 - 2026-12-01: 3 レーンと lifecycle、補間、bevel の Draft。
 
 - 2026-12-01: 実装・RED/GREEN・ネイティブ描画 PNG を確認。位相停止時の lifecycle、未知 ID / stale pose、法線、反転防止を検証対象に追加。
+- 2026-12-01: `v0.2.0` としてリリース（Status を Active に更新）。

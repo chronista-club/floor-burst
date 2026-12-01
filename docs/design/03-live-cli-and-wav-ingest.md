@@ -1,6 +1,6 @@
 # 03. Live CLI と WAV Ingest
 
-> **Status**: Draft
+> **Status**: Active
 > **Related**: spec 03、design 01・02、`mem_1ChaRYA6npD2rGb3zUmGsi`
 > **対象**: `src/main.rs`, `src/transport.rs`, `src/wav.rs`, `schemas/floor_burst.kdl`
 
@@ -46,3 +46,4 @@ Ctrl-C は送信中・待機中も受け、接続とウィンドウを閉じる�
 - 2026-12-01: Late Join の未来 cue 即適用を E2E で再現し履歴を追加。CoreAudio テストはデバイス初期化後に演奏原点を置く。Swift の最終ウィンドウ終了ポリシーを追加。
 - 2026-12-01: 受信待ちの watch channel 切断を成功扱いしないよう修正し、切断 E2E を追加。
 - 2026-12-01: レビュー反映。snapshot に音声キャッシュと同時に配送済み連番の上限を保持し、SetTimeline で空になっても subscribe 済みの旧音声を除外する。ウィンドウ終了時の write/flush BrokenPipe は正常終了とする。他の I/O エラーは伝播する。
+- 2026-12-01: `v0.2.0` としてリリース（Status を Active に更新）。

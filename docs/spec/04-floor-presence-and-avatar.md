@@ -1,6 +1,6 @@
 # 04. Floor Presence と Diver Avatar
 
-> **Status**: Draft
+> **Status**: Active
 > **Related**: spec 03、`mem_1Chabj6D7EXF5maDguFD2U`、`mem_1Chabe7tfiDM4U9CYbU75f`
 > **対象**: `src/presence.rs`, `src/avatar.rs`, `src/transport.rs`, `viewer-macos/FloorBurstViewer.swift`
 

@@ -1,6 +1,6 @@
 # 03. Perform & Dive in Together
 
-> **Status**: Draft
+> **Status**: Active
 > **Related**: `mem_1ChaRYA6npD2rGb3zUmGsi`、`mem_1ChaQ8byjvnBdqshTXLGcM`、spec 01・02
 > **対象**: `src/main.rs`, `src/transport.rs`, `src/wav.rs`
 
