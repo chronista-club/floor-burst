@@ -7,10 +7,10 @@
 //!
 //! Memory: `mem_1ChYqo1fz7JKpBGeEDTpRk`, `mem_1ChYqoEqzifLSKCqyQU1UG`
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock as SyncRwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -45,14 +45,20 @@ pub const AUDIO_FEED_CHANNEL: &str = "burst.audio.feed";
 
 pub const METHOD_JOIN: &str = "Join";
 pub const METHOD_FEED_STATE: &str = "FeedState";
+pub const METHOD_SET_TIMELINE: &str = "SetTimeline";
+pub const TIMELINE_SLOT: &str = ".timeline";
 
 /// 512 slots * 10ms = 5.12 seconds of lock-free retained audio window capacity.
 pub const DEFAULT_AUDIO_QUEUE_CAPACITY: usize = 512;
+pub const RECENT_AUDIO_CHUNKS: usize = 64;
+const RECENT_STATE_PER_SLOT: usize = 128;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct JoinReply {
     pub timeline: Timeline,
     pub slots: BTreeMap<String, TimedSlotValue>,
+    #[serde(default)]
+    pub history: Vec<TimedSlotUpdate>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -71,12 +77,20 @@ struct HubState {
     timeline: Timeline,
     next_rev: u64,
     slots: BTreeMap<String, TimedSlotValue>,
+    history: BTreeMap<String, VecDeque<TimedSlotValue>>,
+}
+
+#[derive(Default)]
+struct AudioCache {
+    next_delivery: u64,
+    recent: VecDeque<(u64, Bytes)>,
 }
 
 struct BurstHub {
     state: RwLock<HubState>,
     state_tx: broadcast::Sender<TimedSlotUpdate>,
-    audio_tx: broadcast::Sender<Bytes>,
+    audio_tx: broadcast::Sender<(u64, Bytes)>,
+    audio_cache: Mutex<AudioCache>,
 }
 
 impl BurstHub {
@@ -88,18 +102,39 @@ impl BurstHub {
                 timeline,
                 next_rev: 1,
                 slots: BTreeMap::new(),
+                history: BTreeMap::new(),
             }),
             state_tx,
             audio_tx,
+            audio_cache: Mutex::new(AudioCache::default()),
         }
     }
 
-    async fn snapshot(&self) -> JoinReply {
+    async fn snapshot(&self) -> (JoinReply, VecDeque<(u64, Bytes)>) {
         let guard = self.state.read().await;
-        JoinReply {
-            timeline: guard.timeline,
-            slots: guard.slots.clone(),
-        }
+        let audio = self
+            .audio_cache
+            .lock()
+            .expect("audio cache lock")
+            .recent
+            .clone();
+        (
+            JoinReply {
+                timeline: guard.timeline,
+                slots: guard.slots.clone(),
+                history: guard
+                    .history
+                    .iter()
+                    .flat_map(|(slot, entries)| {
+                        entries.iter().map(|entry| TimedSlotUpdate {
+                            slot: slot.clone(),
+                            entry: entry.clone(),
+                        })
+                    })
+                    .collect(),
+            },
+            audio,
+        )
     }
 
     async fn apply_state(&self, req: FeedStateRequest) -> TimedSlotValue {
@@ -114,7 +149,11 @@ impl BurstHub {
             value: req.value,
         };
         guard.slots.insert(req.slot.clone(), entry.clone());
-        drop(guard);
+        let history = guard.history.entry(req.slot.clone()).or_default();
+        history.push_back(entry.clone());
+        if history.len() > RECENT_STATE_PER_SLOT {
+            history.pop_front();
+        }
 
         let _ = self.state_tx.send(TimedSlotUpdate {
             slot: req.slot,
@@ -123,8 +162,38 @@ impl BurstHub {
         entry
     }
 
+    async fn set_timeline(&self, timeline: Timeline) {
+        let mut guard = self.state.write().await;
+        guard.timeline = timeline;
+        self.audio_cache
+            .lock()
+            .expect("audio cache lock")
+            .recent
+            .clear();
+        let entry = TimedSlotValue {
+            rev: guard.next_rev,
+            at_time_us: timeline.time_origin_us,
+            at_beats: timeline.beat_origin,
+            value: serde_json::to_value(timeline).expect("serializable timeline"),
+        };
+        guard.next_rev += 1;
+        guard.slots.insert(TIMELINE_SLOT.into(), entry.clone());
+        let _ = self.state_tx.send(TimedSlotUpdate {
+            slot: TIMELINE_SLOT.into(),
+            entry,
+        });
+    }
+
     fn broadcast_audio(&self, raw_chunk: Bytes) {
-        let _ = self.audio_tx.send(raw_chunk);
+        let mut cache = self.audio_cache.lock().expect("audio cache lock");
+        let delivery = cache.next_delivery;
+        cache.next_delivery += 1;
+        cache.recent.push_back((delivery, raw_chunk.clone()));
+        if cache.recent.len() > RECENT_AUDIO_CHUNKS {
+            cache.recent.pop_front();
+        }
+        // Publish under the same lock: a snapshot cannot observe an unpublished prefix.
+        let _ = self.audio_tx.send((delivery, raw_chunk));
     }
 }
 
@@ -211,7 +280,7 @@ async fn serve_control(
                 // Subscribe to state & audio broadcasts BEFORE taking snapshot so no update is missed
                 let mut state_rx = hub.state_tx.subscribe();
                 let mut audio_rx = hub.audio_tx.subscribe();
-                let snapshot = hub.snapshot().await;
+                let (snapshot, recent) = hub.snapshot().await;
 
                 let state_stream = ctx.open_server_stream(STATE_FEED_CHANNEL).await?;
                 let audio_stream = ctx.open_server_stream(AUDIO_FEED_CHANNEL).await?;
@@ -229,10 +298,21 @@ async fn serve_control(
                 });
 
                 let audio_task = tokio::spawn(async move {
-                    while let Ok(raw_chunk) = audio_rx.recv().await {
+                    let mut last_delivery = None;
+                    for (delivery, raw_chunk) in recent {
+                        if audio_stream.send_raw_frame(&raw_chunk).await.is_err() {
+                            return;
+                        }
+                        last_delivery = Some(delivery);
+                    }
+                    while let Ok((delivery, raw_chunk)) = audio_rx.recv().await {
+                        if last_delivery.is_some_and(|last| delivery <= last) {
+                            continue;
+                        }
                         if audio_stream.send_raw_frame(&raw_chunk).await.is_err() {
                             break;
                         }
+                        last_delivery = Some(delivery);
                     }
                     let _ = audio_stream.close_stream().await;
                 });
@@ -244,10 +324,37 @@ async fn serve_control(
                     .send_response(message.id, &message.method, &snapshot)
                     .await?;
             }
+            METHOD_SET_TIMELINE => {
+                let timeline: Timeline = message
+                    .payload_as_value()
+                    .and_then(|v| serde_json::from_value(v).map_err(Into::into))?;
+                if timeline.tempo.micros_per_beat <= 0 {
+                    channel
+                        .send_error(
+                            message.id,
+                            &message.method,
+                            &serde_json::json!({"error": "invalid tempo"}),
+                        )
+                        .await?;
+                    continue;
+                }
+                hub.set_timeline(timeline).await;
+                channel
+                    .send_response(
+                        message.id,
+                        &message.method,
+                        &serde_json::json!({"ok": true}),
+                    )
+                    .await?;
+            }
             METHOD_FEED_STATE => {
                 let req: FeedStateRequest = message
                     .payload_as_value()
                     .and_then(|v| serde_json::from_value(v).map_err(Into::into))?;
+                if req.slot == TIMELINE_SLOT {
+                    channel.send_error(message.id, &message.method, &serde_json::json!({"error": "use SetTimeline for reserved .timeline slot"})).await?;
+                    continue;
+                }
                 let entry = hub.apply_state(req).await;
                 channel
                     .send_response(message.id, &message.method, &FeedStateReply { entry })
@@ -315,6 +422,11 @@ impl BurstFeeder {
         })
     }
 
+    pub async fn set_timeline(&self, timeline: Timeline) -> Result<()> {
+        let _: serde_json::Value = self.control.request(METHOD_SET_TIMELINE, &timeline).await?;
+        Ok(())
+    }
+
     pub async fn feed_state(
         &self,
         slot: impl Into<String>,
@@ -350,7 +462,7 @@ impl BurstFeeder {
 pub struct BurstViewer {
     client: ProtocolClient,
     control: UnisonChannel,
-    timeline: Timeline,
+    timeline: Arc<SyncRwLock<Timeline>>,
     audio_queue: Option<RetainingQueue>,
     audio_count_rx: watch::Receiver<usize>,
     state_buffer: Arc<Mutex<TimedStateBuffer>>,
@@ -387,8 +499,17 @@ impl BurstViewer {
         let audio_writer = audio_queue.writer();
         let (audio_count_tx, audio_count_rx) = watch::channel(0_usize);
 
+        let timeline = Arc::new(SyncRwLock::new(reply.timeline));
+        let mut timeline_rev = reply.slots.get(TIMELINE_SLOT).map_or(0, |v| v.rev);
         let mut initial_state_buf = TimedStateBuffer::new();
-        initial_state_buf.apply_snapshot(reply.slots);
+        // Reconstruct state at the playhead, not at the latest scheduled (future) cue.
+        for (slot, entry) in reply.slots {
+            initial_state_buf.schedule_update(TimedSlotUpdate { slot, entry });
+        }
+        for update in reply.history {
+            initial_state_buf.schedule_update(update);
+        }
+        initial_state_buf.advance_to(reply.timeline.time_origin_us);
         let state_buffer = Arc::new(Mutex::new(initial_state_buf));
         let (state_count_tx, state_count_rx) = watch::channel(0_usize);
 
@@ -402,10 +523,19 @@ impl BurstViewer {
 
         // Spawn Reliable State Lane receiver task
         let state_buf_clone = state_buffer.clone();
+        let timeline_clone = timeline.clone();
         let state_task = tokio::spawn(async move {
             let mut count = 0_usize;
             while let Ok(TypedFrame::Raw(bytes)) = state_stream.recv_typed_frame().await {
                 if let Ok(update) = serde_json::from_slice::<TimedSlotUpdate>(&bytes) {
+                    if update.slot == TIMELINE_SLOT
+                        && update.entry.rev > timeline_rev
+                        && let Ok(value) =
+                            serde_json::from_value::<Timeline>(update.entry.value.clone())
+                    {
+                        *timeline_clone.write().expect("timeline lock") = value;
+                        timeline_rev = update.entry.rev;
+                    }
                     if let Ok(mut guard) = state_buf_clone.lock() {
                         guard.schedule_update(update);
                     }
@@ -440,7 +570,7 @@ impl BurstViewer {
         Ok(Self {
             client,
             control,
-            timeline: reply.timeline,
+            timeline,
             audio_queue: Some(audio_queue),
             audio_count_rx,
             state_buffer,
@@ -453,7 +583,7 @@ impl BurstViewer {
     }
 
     pub fn timeline(&self) -> Timeline {
-        self.timeline
+        *self.timeline.read().expect("timeline lock")
     }
 
     pub fn playhead_time_us(&self) -> TimeUs {
@@ -524,7 +654,7 @@ impl BurstViewer {
             .and_then(|entry| entry.value.as_str())
             .and_then(|kdl_src| ClubBlueprint::parse_kdl(kdl_src).ok());
         let club_ref = dynamic_club.as_ref().unwrap_or(fallback_club);
-        evaluate_scene(club_ref, &self.timeline, playhead, &slots)
+        evaluate_scene(club_ref, &self.timeline(), playhead, &slots)
     }
 
     pub async fn wait_for_audio_chunks(
@@ -534,19 +664,21 @@ impl BurstViewer {
     ) -> Result<()> {
         let mut rx = self.audio_count_rx.clone();
         tokio::time::timeout(timeout, async move {
-            let _ = rx.wait_for(|&c| c >= target_count).await;
+            rx.wait_for(|&c| c >= target_count).await.map(|_| ())
         })
         .await
-        .context("timed out waiting for audio chunks")
+        .context("timed out waiting for audio chunks")?
+        .context("audio stream closed before receiving requested chunks")
     }
 
     pub async fn wait_for_pending_state(&self, timeout: Duration) -> Result<()> {
         let mut rx = self.state_count_rx.clone();
         tokio::time::timeout(timeout, async move {
-            let _ = rx.wait_for(|&c| c >= 1).await;
+            rx.wait_for(|&c| c >= 1).await.map(|_| ())
         })
         .await
-        .context("timed out waiting for state update")
+        .context("timed out waiting for state update")?
+        .context("state stream closed before receiving update")
     }
 
     pub async fn close(self) {
