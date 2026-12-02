@@ -25,7 +25,7 @@ impl WavAudio {
             self.sample_rate > 0 && self.samples.len().is_multiple_of(2),
             "invalid stereo audio"
         );
-        ensure!(timeline.tempo.micros_per_beat > 0, "invalid timeline tempo");
+        ensure!(timeline.is_valid(), "invalid timeline tempo");
         Ok(self
             .samples
             .chunks(chunk_frames * 2)

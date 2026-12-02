@@ -9,6 +9,7 @@ pub mod club;
 pub mod macos_audio;
 pub mod queue;
 pub mod renderer;
+pub mod signals;
 pub mod state;
 pub mod timeline;
 pub mod transport;

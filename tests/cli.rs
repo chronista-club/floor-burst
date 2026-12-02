@@ -61,7 +61,7 @@ fn independent_commands_expose_the_live_options_and_demo_stays_compatible() {
 #[cfg(unix)]
 mod live {
     use floor_burst::macos_audio::MachTimebase;
-    use floor_burst::timeline::{Beats, Tempo, TimeUs, Timeline};
+    use floor_burst::timeline::{TimeUs, Timeline};
     use floor_burst::transport::{BurstServer, BurstViewer};
     use floor_burst::wav::write_s24le_wav;
     use std::process::Stdio;
@@ -87,11 +87,7 @@ mod live {
         );
     }
     fn timeline() -> Timeline {
-        Timeline {
-            tempo: Tempo::from_bpm(128.),
-            beat_origin: Beats(0),
-            time_origin_us: TimeUs(MachTimebase::system().now_micros()),
-        }
+        Timeline::real_time(TimeUs(MachTimebase::system().now_micros()))
     }
 
     #[tokio::test]

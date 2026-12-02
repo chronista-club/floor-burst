@@ -15,7 +15,8 @@ KDL で場所を組み、演者が送り、観客は演奏途中から同じ Tim
 | [`club-field`](https://github.com/chronista-club/club-field) | `field` サーバ・Relay・正本（Origin）と写し（Slave）の自動同期基盤 |
 | [`club-unison`](https://github.com/chronista-club/club-unison) | QUIC 通信・汎用オブジェクト同期プロトコル基盤 |
 | [`club-kdl`](https://github.com/chronista-club/club-kdl) | KDL データ記述・シリアライズ基盤 |
-| [`ladyland`](https://github.com/chronista-club/ladyland) | 演奏用 macOS アプリケーション |
+| [`ladyland`](https://github.com/chronista-club/ladyland) | 音・グルーヴに集中する演奏用 macOS アプリケーション（24/48 音声＋`.energy` / `.pulse` / `.cue` 送出） |
+| [`dark-night`](https://github.com/chronista-club/dark-night) | 空間演奏用アプリケーション（`DarkNight` — 光・建築・カメラ・シェーダを即興演奏する5人目のメンバー） |
 | [`chronista.club`](https://github.com/chronista-club/chronista.club) | Web ポータル（`https://chronista.club`） |
 
 ## ミニマムの構成（Conception → Core & E2E 最小ループ）
@@ -54,7 +55,7 @@ cargo test
 
 終了は Ctrl-C、Viewer はウィンドウを閉じても終了します。自動終了は `view --duration-secs 10`。
 WAV 入力は 48kHz PCM16/24/32 または float32、mono/stereo に対応します。
-Presence の仕様・設計は [spec 04](docs/spec/04-floor-presence-and-avatar.md) と [design 04](docs/design/04-datagram-presence-and-tetra-avatar.md) を参照してください。Creo ID はデータ型のみの将来拡張で、現在の入室は Guest です。
+Presence の仕様・設計は [spec 04](docs/spec/04-floor-presence-and-avatar.md) と [design 04](docs/design/04-datagram-presence-and-tetra-avatar.md)、実時間 `TimeUs` 土台純化と共鳴シグナル（`.energy` / `.pulse` / `.cue`）は [spec 05](docs/spec/05-timeus-and-resonance-signals.md) と [design 05](docs/design/05-timeus-purification-and-resonance.md) を参照してください。Creo ID はデータ型のみの将来拡張で、現在の入室は Guest です。
 詳しい実行手順と同期の範囲は [Getting Started](docs/guide/01-getting-started.md)、[spec 03](docs/spec/03-live-perform-and-dive.md)、[design 03](docs/design/03-live-cli-and-wav-ingest.md) を参照してください。
 
 ## ライセンス

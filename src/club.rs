@@ -139,8 +139,18 @@ pub struct EvaluatedSceneFrame {
     pub owner: String,
     pub ambient: AmbientSpec,
     pub playhead_time_us: i64,
+    #[serde(default)]
+    pub elapsed_sec: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tempo_bpm: Option<f64>,
     pub beat: f64,
     pub beat_phase: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy: Option<crate::signals::EnergySignal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pulse: Option<crate::signals::PulseSignal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cue: Option<crate::signals::CueSignal>,
     pub active_camera: EvaluatedCamera,
     pub entities: Vec<EvaluatedEntity>,
 }
@@ -311,9 +321,41 @@ pub fn evaluate_scene(
     playhead_time_us: TimeUs,
     slots: &BTreeMap<String, TimedSlotValue>,
 ) -> EvaluatedSceneFrame {
-    let beats_micro = timeline.to_beats(playhead_time_us).0;
-    let beat = (beats_micro as f64) / (MICROBEATS_PER_BEAT as f64);
-    let beat_phase = beat.rem_euclid(1.0);
+    let (energy, pulse, cue) = crate::signals::extract_signals(slots);
+    let elapsed_sec = ((i128::from(playhead_time_us.0) - i128::from(timeline.time_origin_us.0))
+        as f64)
+        / 1_000_000.0;
+    let tempo_bpm = pulse.as_ref().and_then(|p| p.bpm).or_else(|| {
+        timeline
+            .tempo
+            .filter(|t| t.micros_per_beat > 0)
+            .map(|t| t.bpm())
+    });
+
+    let (beat, beat_phase) = if let Some(p) = &pulse
+        && let Some(bpm) = p.bpm
+    {
+        let b = if let Some(sb) = p.story_beat {
+            if p.playing {
+                let pulse_at = p.at_time_us.unwrap_or(playhead_time_us.0);
+                let dt_sec =
+                    ((i128::from(playhead_time_us.0) - i128::from(pulse_at)) as f64) / 1_000_000.0;
+                sb + dt_sec * (bpm / 60.0)
+            } else {
+                sb
+            }
+        } else {
+            let origin_beat = (timeline.beat_origin.0 as f64) / (MICROBEATS_PER_BEAT as f64);
+            origin_beat + elapsed_sec * (bpm / 60.0)
+        };
+        (b, b.rem_euclid(1.0))
+    } else if let Some(beats_micro) = timeline.beat_at(playhead_time_us) {
+        let b = (beats_micro.0 as f64) / (MICROBEATS_PER_BEAT as f64);
+        (b, b.rem_euclid(1.0))
+    } else {
+        // Free-Time: calm continuous real-time breathing phase without a fake BPM counter
+        (0.0, (elapsed_sec * 1.25).rem_euclid(1.0))
+    };
 
     // 1. Resolve active camera rig from `camera` slot (or fallback to first camera)
     let requested_cam_id = slots.get("camera").and_then(|entry| {
@@ -337,7 +379,12 @@ pub fn evaluate_scene(
         });
 
     let active_camera = if cam_spec.orbit_speed.abs() > 1e-6 {
-        let angle = beat.max(0.0) * cam_spec.orbit_speed;
+        let orbit_driver = if tempo_bpm.is_some() {
+            beat.max(0.0)
+        } else {
+            elapsed_sec.max(0.0) * 1.5
+        };
+        let angle = orbit_driver * cam_spec.orbit_speed;
         let dx = cam_spec.pos[0] - cam_spec.target[0];
         let dz = cam_spec.pos[2] - cam_spec.target[2];
         let cos_a = angle.cos();
@@ -361,15 +408,34 @@ pub fn evaluate_scene(
         }
     };
 
-    // 2. Evaluate each FieldEntity against its bound slot and current beat_phase
+    // Passive resonance from `.energy` & `.cue` (overridden whenever DarkNight / Feeder sets explicit entity slot intensity)
+    let energy_boost = energy.as_ref().map_or(0.0, |e| e.rms * 1.6 + e.peak * 0.55);
+    let (cue_scale, cue_flash) = if let Some(c) = &cue {
+        let raw_age_us =
+            i128::from(playhead_time_us.0) - i128::from(c.at_time_us.unwrap_or(playhead_time_us.0));
+        let age_sec = (raw_age_us.max(0) as f64) / 1_000_000.0;
+        match c.kind.as_str() {
+            "blackout" => (0.12, 0.0),
+            "break" => (0.55, 0.25 * (-age_sec * 2.5).exp()),
+            "drop" | "downbeat" => (1.0, 1.15 * (-age_sec * 3.0).exp()),
+            _ => (1.0, 0.45 * (-age_sec * 3.0).exp()),
+        }
+    } else {
+        (1.0, 0.0)
+    };
+
+    // 2. Evaluate each FieldEntity against its bound slot and current beat_phase / resonance
     let mut entities = Vec::with_capacity(blueprint.entities.len());
     for ent in &blueprint.entities {
         let mut pos = ent.transform.pos;
         let mut rot = ent.transform.rot;
         let mut scale = ent.transform.scale;
         let mut color = ent.shader.base_color.clone();
-        let mut emissive_intensity = 1.0 + (1.0 - beat_phase) * 0.35;
-        let mut light_intensity = ent.light.as_ref().map(|l| l.intensity).unwrap_or(0.0);
+        let mut emissive_intensity =
+            (1.0 + (1.0 - beat_phase) * 0.35 + energy_boost + cue_flash) * cue_scale;
+        let base_light = ent.light.as_ref().map(|l| l.intensity).unwrap_or(0.0);
+        let mut light_intensity =
+            base_light * (1.0 + energy_boost * 0.6 + cue_flash * 0.5) * cue_scale;
 
         if let Some(slot_name) = &ent.bind_slot
             && let Some(slot_entry) = slots.get(slot_name)
@@ -404,6 +470,10 @@ pub fn evaluate_scene(
             {
                 pos = [x, y, z];
             }
+        } else if energy_boost > 0.05 {
+            // Subtle organic scale breath when driven purely by live audio energy
+            let factor = 1.0 + (energy_boost * 0.06).min(0.18);
+            scale = [scale[0] * factor, scale[1] * factor, scale[2] * factor];
         }
 
         entities.push(EvaluatedEntity {
@@ -430,8 +500,13 @@ pub fn evaluate_scene(
         owner: blueprint.owner.clone(),
         ambient: blueprint.ambient.clone(),
         playhead_time_us: playhead_time_us.0,
+        elapsed_sec,
+        tempo_bpm,
         beat,
         beat_phase,
+        energy,
+        pulse,
+        cue,
         active_camera,
         entities,
     }
@@ -440,7 +515,7 @@ pub fn evaluate_scene(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::timeline::{Beats, Tempo};
+    use crate::timeline::Beats;
     use serde_json::json;
 
     const SAMPLE_UNDERGROUND_KDL: &str = r##"
@@ -494,11 +569,7 @@ mod tests {
     #[test]
     fn evaluate_scene_applies_bound_slots_camera_switch_and_beat_phase() {
         let bp = ClubBlueprint::parse_kdl(SAMPLE_UNDERGROUND_KDL).unwrap();
-        let timeline = Timeline {
-            tempo: Tempo::from_bpm(120.0), // 500_000 us per beat
-            beat_origin: Beats(0),
-            time_origin_us: TimeUs(1_000_000),
-        };
+        let timeline = Timeline::with_bpm(120.0, TimeUs(1_000_000));
 
         let mut slots = BTreeMap::new();
         slots.insert(
@@ -555,11 +626,7 @@ mod tests {
         assert_eq!(arena.name, "starlight-arena");
         assert_ne!(underground.entities.len(), arena.entities.len());
 
-        let timeline = Timeline {
-            tempo: Tempo::from_bpm(128.0),
-            beat_origin: Beats(0),
-            time_origin_us: TimeUs(1_000_000),
-        };
+        let timeline = Timeline::with_bpm(128.0, TimeUs(1_000_000));
         let slots = BTreeMap::new();
 
         let frame_u = evaluate_scene(&underground, &timeline, TimeUs(1_000_000), &slots);
@@ -574,11 +641,7 @@ mod tests {
     #[test]
     fn evaluated_scene_frame_omits_follow_self_by_default_and_serializes_when_set() {
         let bp = ClubBlueprint::parse_kdl(SAMPLE_UNDERGROUND_KDL).unwrap();
-        let timeline = Timeline {
-            tempo: Tempo::from_bpm(128.0),
-            beat_origin: Beats(0),
-            time_origin_us: TimeUs(1_000_000),
-        };
+        let timeline = Timeline::with_bpm(128.0, TimeUs(1_000_000));
         let mut frame = evaluate_scene(&bp, &timeline, TimeUs(1_000_000), &BTreeMap::new());
         assert_eq!(frame.follow_self, None);
         let default_json = serde_json::to_value(&frame).unwrap();
@@ -587,5 +650,98 @@ mod tests {
         frame.follow_self = Some(true);
         let follow_json = serde_json::to_value(&frame).unwrap();
         assert_eq!(follow_json.get("follow_self"), Some(&json!(true)));
+    }
+
+    // Memory: mem_1Chc6NFZiiBVWEyFavb9Eg
+    #[test]
+    fn evaluate_scene_supports_free_time_and_resonates_with_energy_and_cue_unless_overridden() {
+        use crate::signals::{CUE_SLOT, ENERGY_SLOT};
+
+        let bp = ClubBlueprint::parse_kdl(SAMPLE_UNDERGROUND_KDL).unwrap();
+        let free_tl = Timeline::real_time(TimeUs(1_000_000));
+        let quiet_frame = evaluate_scene(&bp, &free_tl, TimeUs(2_500_000), &BTreeMap::new());
+        assert_eq!(quiet_frame.tempo_bpm, None);
+        assert!((quiet_frame.elapsed_sec - 1.5).abs() < 1e-6);
+        let quiet_mono = quiet_frame
+            .entities
+            .iter()
+            .find(|e| e.id == "dj-monolith")
+            .unwrap();
+
+        let mut energized_slots = BTreeMap::new();
+        energized_slots.insert(
+            ENERGY_SLOT.to_string(),
+            TimedSlotValue {
+                rev: 1,
+                at_time_us: TimeUs(2_500_000),
+                at_beats: Beats(0),
+                value: json!({
+                    "rms": 0.45,
+                    "peak": 0.85,
+                    "selected_track": 1,
+                    "active_tracks": []
+                }),
+            },
+        );
+        energized_slots.insert(
+            CUE_SLOT.to_string(),
+            TimedSlotValue {
+                rev: 2,
+                at_time_us: TimeUs(2_450_000),
+                at_beats: Beats(0),
+                value: json!({ "kind": "drop", "label": "Drop" }),
+            },
+        );
+        let resonant_frame = evaluate_scene(&bp, &free_tl, TimeUs(2_500_000), &energized_slots);
+        let resonant_mono = resonant_frame
+            .entities
+            .iter()
+            .find(|e| e.id == "dj-monolith")
+            .unwrap();
+        assert!(
+            resonant_mono.emissive_intensity > quiet_mono.emissive_intensity,
+            "Ladyland .energy + .cue drop should boost unspoken entity glow"
+        );
+        assert_eq!(
+            resonant_frame.cue.as_ref().map(|c| c.kind.as_str()),
+            Some("drop")
+        );
+
+        // Explicit DarkNight `stage` slot intensity takes precedence over passive resonance
+        energized_slots.insert(
+            "stage".to_string(),
+            TimedSlotValue {
+                rev: 3,
+                at_time_us: TimeUs(2_500_000),
+                at_beats: Beats(0),
+                value: json!({ "intensity": 0.42, "color": "#101820" }),
+            },
+        );
+        let overridden = evaluate_scene(&bp, &free_tl, TimeUs(2_500_000), &energized_slots);
+        let overridden_mono = overridden
+            .entities
+            .iter()
+            .find(|e| e.id == "dj-monolith")
+            .unwrap();
+        assert!((overridden_mono.light_intensity - 0.42).abs() < 1e-6);
+        assert_eq!(overridden_mono.color, "#101820");
+
+        // `.pulse.bpm` overrides `timeline.tempo` and smoothly interpolates `story_beat` over time
+        let bpm_tl = Timeline::with_bpm(120.0, TimeUs(1_000_000));
+        let mut pulse_slots = BTreeMap::new();
+        pulse_slots.insert(
+            crate::signals::PULSE_SLOT.to_string(),
+            TimedSlotValue {
+                rev: 4,
+                at_time_us: TimeUs(2_000_000),
+                at_beats: Beats(0),
+                value: json!({ "bpm": 60.0, "playing": true, "story_beat": 10.0 }),
+            },
+        );
+        // 0.5s after 2_000_000 at 60 BPM -> story_beat advances from 10.0 to 10.5!
+        let pulsed = evaluate_scene(&bp, &bpm_tl, TimeUs(2_500_000), &pulse_slots);
+        assert_eq!(pulsed.tempo_bpm, Some(60.0));
+        assert!((pulsed.beat - 10.5).abs() < 1e-6);
+        assert!((pulsed.beat_phase - 0.5).abs() < 1e-6);
     }
 }
