@@ -322,7 +322,9 @@ pub fn evaluate_scene(
     slots: &BTreeMap<String, TimedSlotValue>,
 ) -> EvaluatedSceneFrame {
     let (energy, pulse, cue) = crate::signals::extract_signals(slots);
-    let elapsed_sec = ((playhead_time_us.0 - timeline.time_origin_us.0) as f64) / 1_000_000.0;
+    let elapsed_sec = ((i128::from(playhead_time_us.0) - i128::from(timeline.time_origin_us.0))
+        as f64)
+        / 1_000_000.0;
     let tempo_bpm = pulse.as_ref().and_then(|p| p.bpm).or_else(|| {
         timeline
             .tempo
@@ -330,14 +332,25 @@ pub fn evaluate_scene(
             .map(|t| t.bpm())
     });
 
-    let (beat, beat_phase) = if let Some(beats_micro) = timeline.beat_at(playhead_time_us) {
-        let b = (beats_micro.0 as f64) / (MICROBEATS_PER_BEAT as f64);
+    let (beat, beat_phase) = if let Some(p) = &pulse
+        && let Some(bpm) = p.bpm
+    {
+        let b = if let Some(sb) = p.story_beat {
+            if p.playing {
+                let pulse_at = p.at_time_us.unwrap_or(playhead_time_us.0);
+                let dt_sec =
+                    ((i128::from(playhead_time_us.0) - i128::from(pulse_at)) as f64) / 1_000_000.0;
+                sb + dt_sec * (bpm / 60.0)
+            } else {
+                sb
+            }
+        } else {
+            let origin_beat = (timeline.beat_origin.0 as f64) / (MICROBEATS_PER_BEAT as f64);
+            origin_beat + elapsed_sec * (bpm / 60.0)
+        };
         (b, b.rem_euclid(1.0))
-    } else if let Some(bpm) = tempo_bpm {
-        let b = pulse
-            .as_ref()
-            .and_then(|p| p.story_beat)
-            .unwrap_or_else(|| elapsed_sec * (bpm / 60.0));
+    } else if let Some(beats_micro) = timeline.beat_at(playhead_time_us) {
+        let b = (beats_micro.0 as f64) / (MICROBEATS_PER_BEAT as f64);
         (b, b.rem_euclid(1.0))
     } else {
         // Free-Time: calm continuous real-time breathing phase without a fake BPM counter
@@ -398,9 +411,9 @@ pub fn evaluate_scene(
     // Passive resonance from `.energy` & `.cue` (overridden whenever DarkNight / Feeder sets explicit entity slot intensity)
     let energy_boost = energy.as_ref().map_or(0.0, |e| e.rms * 1.6 + e.peak * 0.55);
     let (cue_scale, cue_flash) = if let Some(c) = &cue {
-        let age_sec = ((playhead_time_us.0 - c.at_time_us.unwrap_or(playhead_time_us.0)).max(0)
-            as f64)
-            / 1_000_000.0;
+        let raw_age_us =
+            i128::from(playhead_time_us.0) - i128::from(c.at_time_us.unwrap_or(playhead_time_us.0));
+        let age_sec = (raw_age_us.max(0) as f64) / 1_000_000.0;
         match c.kind.as_str() {
             "blackout" => (0.12, 0.0),
             "break" => (0.55, 0.25 * (-age_sec * 2.5).exp()),
@@ -712,5 +725,23 @@ mod tests {
             .unwrap();
         assert!((overridden_mono.light_intensity - 0.42).abs() < 1e-6);
         assert_eq!(overridden_mono.color, "#101820");
+
+        // `.pulse.bpm` overrides `timeline.tempo` and smoothly interpolates `story_beat` over time
+        let bpm_tl = Timeline::with_bpm(120.0, TimeUs(1_000_000));
+        let mut pulse_slots = BTreeMap::new();
+        pulse_slots.insert(
+            crate::signals::PULSE_SLOT.to_string(),
+            TimedSlotValue {
+                rev: 4,
+                at_time_us: TimeUs(2_000_000),
+                at_beats: Beats(0),
+                value: json!({ "bpm": 60.0, "playing": true, "story_beat": 10.0 }),
+            },
+        );
+        // 0.5s after 2_000_000 at 60 BPM -> story_beat advances from 10.0 to 10.5!
+        let pulsed = evaluate_scene(&bp, &bpm_tl, TimeUs(2_500_000), &pulse_slots);
+        assert_eq!(pulsed.tempo_bpm, Some(60.0));
+        assert!((pulsed.beat - 10.5).abs() < 1e-6);
+        assert!((pulsed.beat_phase - 0.5).abs() < 1e-6);
     }
 }

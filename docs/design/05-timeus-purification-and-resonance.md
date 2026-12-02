@@ -44,8 +44,9 @@ flowchart LR
 ## やってはいけない
 
 - Free-Time を `micros_per_beat = 0` の番兵値で表さない（ゼロ除算の温床になるため必ず `Option<Tempo>` で表す）。
-- 生演奏中の `SetTimeline` で連続した `TimeUs` 音声キャッシュを無条件クリアしない。
-- `.energy` / `.pulse` に NaN や無限大が混入しても SceneKit 側へ非有限値を流さない（`src/signals.rs` 境界で正規化する）。
+- 生演奏中の `SetTimeline` で連続した `TimeUs` 音声キャッシュを無条件クリアしない。一方で下限チェック無しに未来側閾値だけで判定すると過去時刻への再開時に古いチャンクが先頭を塞ぐため、同一 `time_origin_us` または `±640ms` 窓の両側で判定する。
+- `TimeUs` (`i64` / Swift `Int64`) 同士を直接引き算しない（極端な境界値でオーバーフロー panic / trap するため、Rust は `i128` 昇格後減算、Swift は `subtractingReportingOverflow` を使う）。
+- `.energy` / `.pulse` に NaN・無限大や JSON `null` が混入してもスロット全体を落としたり SceneKit 側へ非有限値を流したりしない（`src/signals.rs` 境界で `null` 許容デシリアライズ＋正規化する）。
 
 ## Status log
 

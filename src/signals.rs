@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::state::TimedSlotValue;
 
@@ -12,11 +12,21 @@ pub const ENERGY_SLOT: &str = ".energy";
 pub const PULSE_SLOT: &str = ".pulse";
 pub const CUE_SLOT: &str = ".cue";
 
+fn de_f64_or_zero<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or(0.0))
+}
+
+fn de_string_or_empty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TrackEnergy {
-    pub track: usize,
     #[serde(default)]
+    pub track: usize,
+    #[serde(default, deserialize_with = "de_string_or_empty")]
     pub name: String,
+    #[serde(default, deserialize_with = "de_f64_or_zero")]
     pub level: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
@@ -24,9 +34,9 @@ pub struct TrackEnergy {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EnergySignal {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_f64_or_zero")]
     pub rms: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_f64_or_zero")]
     pub peak: f64,
     #[serde(default)]
     pub selected_track: usize,
@@ -42,12 +52,14 @@ pub struct PulseSignal {
     pub playing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub story_beat: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_time_us: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CueSignal {
     pub kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_or_empty")]
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_time_us: Option<i64>,
@@ -82,6 +94,7 @@ pub fn extract_signals(
             .bpm
             .filter(|b| b.is_finite() && (1.0..=1000.0).contains(b));
         sig.story_beat = sig.story_beat.filter(|b| b.is_finite());
+        sig.at_time_us = Some(entry.at_time_us.0);
         Some(sig)
     });
 
@@ -119,7 +132,7 @@ mod tests {
                     "selected_track": 1,
                     "active_tracks": [
                         { "track": 1, "name": "Madrid (Bass)", "level": 0.65, "color": "#00D4FF" },
-                        { "track": 2, "name": "Muted", "level": -0.3, "color": null }
+                        { "track": 2, "name": null, "level": -0.3, "color": null }
                     ]
                 }),
             },
@@ -145,7 +158,7 @@ mod tests {
                 at_beats: Beats(0),
                 value: json!({
                     "kind": "drop",
-                    "label": "Drop"
+                    "label": null
                 }),
             },
         );
@@ -166,17 +179,38 @@ mod tests {
         assert_eq!(pulse.bpm, Some(124.0));
         assert!(pulse.playing);
         assert_eq!(pulse.story_beat, Some(4.25));
+        assert_eq!(pulse.at_time_us, Some(1_250_000));
 
         let cue = cue.expect("cue signal should parse");
         assert_eq!(cue.kind, "drop");
-        assert_eq!(cue.label, "Drop");
+        assert_eq!(cue.label, "drop", "null label falls back to kind");
         assert_eq!(cue.at_time_us, Some(1_500_000));
+
+        // JSON-serialized NaN/Inf becomes null; must sanitize to 0.0 without dropping `.energy`!
+        slots.insert(
+            ENERGY_SLOT.to_string(),
+            TimedSlotValue {
+                rev: 4,
+                at_time_us: TimeUs(2_000_000),
+                at_beats: Beats(0),
+                value: json!({
+                    "rms": null,
+                    "peak": 0.5,
+                    "active_tracks": [{ "track": 1 }]
+                }),
+            },
+        );
+        let (null_rms_energy, _, _) = extract_signals(&slots);
+        let null_rms_energy = null_rms_energy.expect("null rms must not drop energy slot");
+        assert_eq!(null_rms_energy.rms, 0.0);
+        assert_eq!(null_rms_energy.peak, 0.5);
+        assert_eq!(null_rms_energy.active_tracks[0].level, 0.0);
 
         // Free-time pulse with null bpm and negative/zero bpm sanitization
         slots.insert(
             PULSE_SLOT.to_string(),
             TimedSlotValue {
-                rev: 4,
+                rev: 5,
                 at_time_us: TimeUs(2_000_000),
                 at_beats: Beats(0),
                 value: json!({ "bpm": -10.0, "playing": false, "story_beat": null }),

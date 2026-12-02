@@ -23,8 +23,11 @@ pub struct Tempo {
 
 impl Tempo {
     pub fn from_bpm(bpm: f64) -> Self {
-        assert!(bpm > 0.0, "BPM must be positive");
-        let micros_per_beat = ((MICROS_PER_MINUTE as f64) / bpm).round() as i64;
+        assert!(
+            bpm.is_finite() && bpm > 0.0,
+            "BPM must be finite and positive"
+        );
+        let micros_per_beat = (((MICROS_PER_MINUTE as f64) / bpm).round() as i64).max(1);
         Self { micros_per_beat }
     }
 
@@ -68,10 +71,12 @@ impl Timeline {
     /// `tempo` が設定されている場合のみ `TimeUs` からマイクロ拍 `Beats` を導出する。
     pub fn beat_at(&self, time_us: TimeUs) -> Option<Beats> {
         let tempo = self.tempo.filter(|t| t.micros_per_beat > 0)?;
-        let delta_us = (time_us.0 - self.time_origin_us.0) as i128;
+        let delta_us = i128::from(time_us.0) - i128::from(self.time_origin_us.0);
         let delta_beats =
-            (delta_us * (MICROBEATS_PER_BEAT as i128)) / (tempo.micros_per_beat as i128);
-        Some(Beats(self.beat_origin.0 + (delta_beats as i64)))
+            (delta_us * i128::from(MICROBEATS_PER_BEAT)) / i128::from(tempo.micros_per_beat);
+        let total = (i128::from(self.beat_origin.0) + delta_beats)
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX));
+        Some(Beats(total as i64))
     }
 
     /// 32-byte `AudioChunk` ヘッダ等の互換用: Free-Time 時は `Beats(0)` を返す。
@@ -83,10 +88,12 @@ impl Timeline {
         let Some(tempo) = self.tempo.filter(|t| t.micros_per_beat > 0) else {
             return self.time_origin_us;
         };
-        let delta_beats = (beats.0 - self.beat_origin.0) as i128;
+        let delta_beats = i128::from(beats.0) - i128::from(self.beat_origin.0);
         let delta_us =
-            (delta_beats * (tempo.micros_per_beat as i128)) / (MICROBEATS_PER_BEAT as i128);
-        TimeUs(self.time_origin_us.0 + (delta_us as i64))
+            (delta_beats * i128::from(tempo.micros_per_beat)) / i128::from(MICROBEATS_PER_BEAT);
+        let total = (i128::from(self.time_origin_us.0) + delta_us)
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX));
+        TimeUs(total as i64)
     }
 }
 
@@ -187,5 +194,16 @@ mod tests {
         let free_minimal_json = r#"{"time_origin_us":3000000}"#;
         let parsed_minimal: Timeline = serde_json::from_str(free_minimal_json).unwrap();
         assert_eq!(parsed_minimal, Timeline::real_time(TimeUs(3_000_000)));
+
+        // Extreme TimeUs / Beats boundaries must never panic on i64 subtraction/addition overflow
+        let extreme = Timeline {
+            tempo: Some(Tempo {
+                micros_per_beat: 500_000,
+            }),
+            beat_origin: Beats(i64::MAX - 10),
+            time_origin_us: TimeUs(i64::MIN + 10),
+        };
+        assert_eq!(extreme.beat_at(TimeUs(i64::MAX)), Some(Beats(i64::MAX)));
+        assert_eq!(extreme.from_beats(Beats(i64::MIN)), TimeUs(i64::MIN));
     }
 }

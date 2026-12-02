@@ -60,6 +60,7 @@ pub const TIMELINE_SLOT: &str = ".timeline";
 /// 512 slots * 10ms = 5.12 seconds of lock-free retained audio window capacity.
 pub const DEFAULT_AUDIO_QUEUE_CAPACITY: usize = 512;
 pub const RECENT_AUDIO_CHUNKS: usize = 64;
+const RECENT_AUDIO_WINDOW_US: i128 = (RECENT_AUDIO_CHUNKS as i128) * 10_000;
 const RECENT_STATE_PER_SLOT: usize = 128;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -183,6 +184,7 @@ impl BurstHub {
 
     async fn set_timeline(&self, timeline: Timeline) {
         let mut guard = self.state.write().await;
+        let prev_origin = guard.timeline.time_origin_us;
         guard.timeline = timeline;
         {
             let mut cache = self.audio_cache.lock().expect("audio cache lock");
@@ -190,7 +192,15 @@ impl BurstHub {
                 .recent
                 .back()
                 .and_then(|(_, raw)| AudioChunk::decode_bytes(raw.as_ref()).ok())
-                .is_some_and(|last| timeline.time_origin_us.0 - last.end_time_us().0 <= 50_000);
+                .is_some_and(|last| {
+                    if timeline.time_origin_us == prev_origin {
+                        true
+                    } else {
+                        let gap_us = i128::from(timeline.time_origin_us.0)
+                            - i128::from(last.end_time_us().0);
+                        (-RECENT_AUDIO_WINDOW_US..=RECENT_AUDIO_WINDOW_US).contains(&gap_us)
+                    }
+                });
             if !contiguous_live {
                 cache.recent.clear();
             }
@@ -213,11 +223,16 @@ impl BurstHub {
         let mut cache = self.audio_cache.lock().expect("audio cache lock");
         if let Ok(incoming) = AudioChunk::decode_bytes(raw_chunk.as_ref())
             && let Some((_, prev_raw)) = cache.recent.back()
-            && let Ok(prev) = AudioChunk::decode_bytes(prev_raw.as_ref())
-            && (incoming.seq <= prev.seq
-                || (incoming.begin_time_us.0 - prev.end_time_us().0).abs() > 100_000)
         {
-            cache.recent.clear();
+            let contiguous = AudioChunk::decode_bytes(prev_raw.as_ref()).is_ok_and(|prev| {
+                incoming.seq > prev.seq
+                    && (i128::from(incoming.begin_time_us.0) - i128::from(prev.end_time_us().0))
+                        .abs()
+                        <= 100_000
+            });
+            if !contiguous {
+                cache.recent.clear();
+            }
         }
         let delivery = cache.next_delivery;
         cache.next_delivery += 1;
@@ -944,14 +959,31 @@ mod tests {
             let chunk = AudioChunk::from_s24_frames(seq, begin, Beats(0), 48_000, 2, &samples);
             hub.broadcast_audio(chunk.encode_bytes());
         }
-        // Live band shifts BPM to 124 and declares Downbeat right at the current audio horizon (1_050_000 us)
-        hub.set_timeline(Timeline::with_bpm(124., TimeUs(1_050_000)))
+        // Live band shifts BPM to 124 and declares Downbeat 250ms ahead at capture horizon (1_300_000 us)
+        hub.set_timeline(Timeline::with_bpm(124., TimeUs(1_300_000)))
             .await;
         let (_, recent, _) = hub.snapshot().await;
         assert_eq!(
             recent.len(),
             5,
-            "contiguous real-time AudioChunks must stay cached across live SetTimeline"
+            "contiguous real-time AudioChunks within 640ms window stay cached across live SetTimeline"
+        );
+
+        // Tempo shift on the same origin 30s into a song also preserves cache
+        let hub_long = BurstHub::new(Timeline::with_bpm(120., TimeUs(1_000_000)));
+        let chunk_30s =
+            AudioChunk::from_s24_frames(3000, TimeUs(31_000_000), Beats(0), 48_000, 2, &samples);
+        hub_long.broadcast_audio(chunk_30s.encode_bytes());
+        hub_long
+            .set_timeline(Timeline::with_bpm(126., TimeUs(1_000_000)))
+            .await;
+        assert_eq!(hub_long.snapshot().await.1.len(), 1);
+
+        // Rewinding origin far into the past (new session at t=0) MUST evict old chunks!
+        hub_long.set_timeline(Timeline::real_time(TimeUs(0))).await;
+        assert!(
+            hub_long.snapshot().await.1.is_empty(),
+            "backward jump outside 640ms window must clear stale audio cache"
         );
     }
 }

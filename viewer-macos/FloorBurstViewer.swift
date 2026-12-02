@@ -113,8 +113,11 @@ func formatTimelineBannerSegment(tempoBpm: Double?, beat: Double, elapsedSec: Do
 
 func activeCueBadge(cue: CueSignal?, playheadTimeUs: Int64) -> String? {
     guard let cue = cue else { return nil }
-    if let at = cue.at_time_us, playheadTimeUs - at > 2_000_000 {
-        return nil
+    if let at = cue.at_time_us {
+        let (delta, overflow) = playheadTimeUs.subtractingReportingOverflow(at)
+        if overflow || delta < 0 || delta > 2_000_000 {
+            return nil
+        }
     }
     return cue.label.isEmpty ? cue.kind : cue.label
 }
@@ -679,6 +682,8 @@ precondition(formatTimelineBannerSegment(tempoBpm: nil, beat: 0.0, elapsedSec: 1
 precondition(formatTimelineBannerSegment(tempoBpm: 128.0, beat: 3.0, elapsedSec: 1.5) == "BEAT:  4.00", "Tempo mode formats 1-based beat")
 precondition(activeCueBadge(cue: CueSignal(kind: "drop", label: "Drop", at_time_us: 1_000_000), playheadTimeUs: 2_500_000) == "Drop", "Recent cue badge is active")
 precondition(activeCueBadge(cue: CueSignal(kind: "drop", label: "Drop", at_time_us: 1_000_000), playheadTimeUs: 4_000_000) == nil, "Expired cue badge clears after 2s")
+precondition(activeCueBadge(cue: CueSignal(kind: "drop", label: "Drop", at_time_us: 2_000_000), playheadTimeUs: 1_500_000) == nil, "Future cue badge is not shown prematurely")
+precondition(activeCueBadge(cue: CueSignal(kind: "drop", label: "Drop", at_time_us: Int64.max), playheadTimeUs: Int64.min) == nil, "Extreme cue timestamp subtraction does not trap")
 print("Viewer contract tests passed: controls, geometry normals, and lifecycle")
 #else
 let app = NSApplication.shared
