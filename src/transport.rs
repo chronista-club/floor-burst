@@ -184,11 +184,17 @@ impl BurstHub {
     async fn set_timeline(&self, timeline: Timeline) {
         let mut guard = self.state.write().await;
         guard.timeline = timeline;
-        self.audio_cache
-            .lock()
-            .expect("audio cache lock")
-            .recent
-            .clear();
+        {
+            let mut cache = self.audio_cache.lock().expect("audio cache lock");
+            let contiguous_live = cache
+                .recent
+                .back()
+                .and_then(|(_, raw)| AudioChunk::decode_bytes(raw.as_ref()).ok())
+                .is_some_and(|last| timeline.time_origin_us.0 - last.end_time_us().0 <= 50_000);
+            if !contiguous_live {
+                cache.recent.clear();
+            }
+        }
         let entry = TimedSlotValue {
             rev: guard.next_rev,
             at_time_us: timeline.time_origin_us,
@@ -205,6 +211,14 @@ impl BurstHub {
 
     fn broadcast_audio(&self, raw_chunk: Bytes) {
         let mut cache = self.audio_cache.lock().expect("audio cache lock");
+        if let Ok(incoming) = AudioChunk::decode_bytes(raw_chunk.as_ref())
+            && let Some((_, prev_raw)) = cache.recent.back()
+            && let Ok(prev) = AudioChunk::decode_bytes(prev_raw.as_ref())
+            && (incoming.seq <= prev.seq
+                || (incoming.begin_time_us.0 - prev.end_time_us().0).abs() > 100_000)
+        {
+            cache.recent.clear();
+        }
         let delivery = cache.next_delivery;
         cache.next_delivery += 1;
         cache.recent.push_back((delivery, raw_chunk.clone()));
@@ -451,7 +465,7 @@ async fn serve_control(
                 let timeline: Timeline = message
                     .payload_as_value()
                     .and_then(|v| serde_json::from_value(v).map_err(Into::into))?;
-                if timeline.tempo.micros_per_beat <= 0 {
+                if !timeline.is_valid() {
                     channel
                         .send_error(
                             message.id,
@@ -889,16 +903,12 @@ impl BurstViewer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::timeline::{Beats, Tempo};
+    use crate::timeline::Beats;
 
     // Memory: mem_1ChaRYA6npD2rGb3zUmGsi
     #[tokio::test]
     async fn snapshot_retains_delivery_watermark_when_timeline_clears_audio_cache() {
-        let timeline = Timeline {
-            tempo: Tempo::from_bpm(120.),
-            beat_origin: Beats(0),
-            time_origin_us: TimeUs(0),
-        };
+        let timeline = Timeline::with_bpm(120., TimeUs(0));
         let hub = BurstHub::new(timeline);
         assert_eq!(hub.snapshot().await.2, None);
         let mut rx = hub.audio_tx.subscribe();
@@ -921,5 +931,27 @@ mod tests {
         hub.broadcast_audio(Bytes::from_static(b"new timeline"));
         let (new_delivery, _) = rx.recv().await.unwrap();
         assert!(Some(new_delivery) > watermark);
+    }
+
+    // Memory: mem_1Chc6NFZiiBVWEyFavb9Eg
+    #[tokio::test]
+    async fn set_timeline_preserves_contiguous_live_audio_cache_for_late_joiners() {
+        let initial = Timeline::with_bpm(120., TimeUs(1_000_000));
+        let hub = BurstHub::new(initial);
+        let samples = vec![42_000_i32; 480 * 2];
+        for seq in 0..5_u64 {
+            let begin = TimeUs(1_000_000 + seq as i64 * 10_000);
+            let chunk = AudioChunk::from_s24_frames(seq, begin, Beats(0), 48_000, 2, &samples);
+            hub.broadcast_audio(chunk.encode_bytes());
+        }
+        // Live band shifts BPM to 124 and declares Downbeat right at the current audio horizon (1_050_000 us)
+        hub.set_timeline(Timeline::with_bpm(124., TimeUs(1_050_000)))
+            .await;
+        let (_, recent, _) = hub.snapshot().await;
+        assert_eq!(
+            recent.len(),
+            5,
+            "contiguous real-time AudioChunks must stay cached across live SetTimeline"
+        );
     }
 }

@@ -1,15 +1,19 @@
-//! 共通 Timeline（時刻 `TimeUs` ⇄ 拍 `Beats` 全単射）と `GhostXForm` 時計変換。
-//! Memory: `mem_1ChYqoEqzifLSKCqyQU1UG`
+//! 共通 Timeline（物理時間 `TimeUs` 正本 ＋ 任意の拍変換 `Option<Tempo>`）と `GhostXForm` 時計変換。
+//! Memory: `mem_1ChYqoEqzifLSKCqyQU1UG`, `mem_1Chc2LeUbgKnpuJuTPTF3C`, `mem_1Chc6NFZiiBVWEyFavb9Eg`
 
 use serde::{Deserialize, Serialize};
 
 pub const MICROBEATS_PER_BEAT: i64 = 1_000_000;
 pub const MICROS_PER_MINUTE: i64 = 60_000_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct TimeUs(pub i64);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct Beats(pub i64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,23 +35,57 @@ impl Tempo {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Timeline {
-    pub tempo: Tempo,
+    #[serde(default)]
+    pub tempo: Option<Tempo>,
+    #[serde(default)]
     pub beat_origin: Beats,
     pub time_origin_us: TimeUs,
 }
 
 impl Timeline {
-    pub fn to_beats(&self, time_us: TimeUs) -> Beats {
+    /// BPM を持たない純粋な実時間 `TimeUs` タイムライン（生バンドのフリー演奏・朗読・演劇・空間待機状態）。
+    pub fn real_time(time_origin_us: TimeUs) -> Self {
+        Self {
+            tempo: None,
+            beat_origin: Beats(0),
+            time_origin_us,
+        }
+    }
+
+    /// 指定 BPM を持つタイムライン。
+    pub fn with_bpm(bpm: f64, time_origin_us: TimeUs) -> Self {
+        Self {
+            tempo: Some(Tempo::from_bpm(bpm)),
+            beat_origin: Beats(0),
+            time_origin_us,
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.tempo.is_none_or(|t| t.micros_per_beat > 0)
+    }
+
+    /// `tempo` が設定されている場合のみ `TimeUs` からマイクロ拍 `Beats` を導出する。
+    pub fn beat_at(&self, time_us: TimeUs) -> Option<Beats> {
+        let tempo = self.tempo.filter(|t| t.micros_per_beat > 0)?;
         let delta_us = (time_us.0 - self.time_origin_us.0) as i128;
         let delta_beats =
-            (delta_us * (MICROBEATS_PER_BEAT as i128)) / (self.tempo.micros_per_beat as i128);
-        Beats(self.beat_origin.0 + (delta_beats as i64))
+            (delta_us * (MICROBEATS_PER_BEAT as i128)) / (tempo.micros_per_beat as i128);
+        Some(Beats(self.beat_origin.0 + (delta_beats as i64)))
+    }
+
+    /// 32-byte `AudioChunk` ヘッダ等の互換用: Free-Time 時は `Beats(0)` を返す。
+    pub fn to_beats(&self, time_us: TimeUs) -> Beats {
+        self.beat_at(time_us).unwrap_or(Beats(0))
     }
 
     pub fn from_beats(&self, beats: Beats) -> TimeUs {
+        let Some(tempo) = self.tempo.filter(|t| t.micros_per_beat > 0) else {
+            return self.time_origin_us;
+        };
         let delta_beats = (beats.0 - self.beat_origin.0) as i128;
         let delta_us =
-            (delta_beats * (self.tempo.micros_per_beat as i128)) / (MICROBEATS_PER_BEAT as i128);
+            (delta_beats * (tempo.micros_per_beat as i128)) / (MICROBEATS_PER_BEAT as i128);
         TimeUs(self.time_origin_us.0 + (delta_us as i64))
     }
 }
@@ -86,13 +124,14 @@ mod tests {
     #[test]
     fn timeline_bijection_120_bpm_roundtrip() {
         let timeline = Timeline {
-            tempo: Tempo::from_bpm(120.0), // 1 beat = 500,000 us
+            tempo: Some(Tempo::from_bpm(120.0)), // 1 beat = 500,000 us
             beat_origin: Beats(4 * MICROBEATS_PER_BEAT),
             time_origin_us: TimeUs(1_000_000),
         };
 
-        assert_eq!(timeline.tempo.micros_per_beat, 500_000);
-        assert!((timeline.tempo.bpm() - 120.0).abs() < 1e-6);
+        let tempo = timeline.tempo.unwrap();
+        assert_eq!(tempo.micros_per_beat, 500_000);
+        assert!((tempo.bpm() - 120.0).abs() < 1e-6);
 
         // At time_origin_us + 1,500,000 us (3 beats later) -> beat 7.0
         let t = TimeUs(2_500_000);
@@ -118,5 +157,35 @@ mod tests {
         // 10_000_000 * 1.0001 + 500_000 = 10_001_000 + 500_000 = 10_501_000
         assert_eq!(ghost, TimeUs(10_501_000));
         assert_eq!(xform.ghost_to_host(ghost), host);
+    }
+
+    // Memory: mem_1Chc6NFZiiBVWEyFavb9Eg
+    #[test]
+    fn free_time_timeline_deserializes_null_or_missing_tempo_and_preserves_ladyland_wire_json() {
+        let ladyland_json =
+            r#"{"tempo":{"micros_per_beat":500000},"beat_origin":0,"time_origin_us":1000000}"#;
+        let parsed_bpm: Timeline = serde_json::from_str(ladyland_json).unwrap();
+        assert_eq!(
+            parsed_bpm.tempo,
+            Some(Tempo {
+                micros_per_beat: 500_000
+            })
+        );
+        assert!(parsed_bpm.is_valid());
+        assert_eq!(
+            parsed_bpm.beat_at(TimeUs(1_500_000)),
+            Some(Beats(1_000_000))
+        );
+
+        let free_null_json = r#"{"tempo":null,"beat_origin":0,"time_origin_us":2000000}"#;
+        let parsed_free: Timeline = serde_json::from_str(free_null_json).unwrap();
+        assert_eq!(parsed_free, Timeline::real_time(TimeUs(2_000_000)));
+        assert!(parsed_free.is_valid());
+        assert_eq!(parsed_free.beat_at(TimeUs(3_500_000)), None);
+        assert_eq!(parsed_free.to_beats(TimeUs(3_500_000)), Beats(0));
+
+        let free_minimal_json = r#"{"time_origin_us":3000000}"#;
+        let parsed_minimal: Timeline = serde_json::from_str(free_minimal_json).unwrap();
+        assert_eq!(parsed_minimal, Timeline::real_time(TimeUs(3_000_000)));
     }
 }

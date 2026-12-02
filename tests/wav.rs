@@ -1,6 +1,6 @@
 // Memory: mem_1ChaRYA6npD2rGb3zUmGsi
 use floor_burst::audio::{S24_MAX, S24_MIN};
-use floor_burst::timeline::{Beats, Tempo, TimeUs, Timeline};
+use floor_burst::timeline::{Beats, TimeUs, Timeline};
 use floor_burst::wav::{parse_wav_bytes, read_wav_file, write_s24le_wav};
 
 fn wav(format: u16, bits: u16, channels: u16, data: &[u8]) -> Vec<u8> {
@@ -88,17 +88,18 @@ fn wav_roundtrip_chunks_preserve_samples_timestamps_and_partial_tail() {
     let audio = read_wav_file(&path).unwrap();
     std::fs::remove_file(path).unwrap();
     assert_eq!(audio.samples, samples);
-    let timeline = Timeline {
-        tempo: Tempo::from_bpm(123.),
-        beat_origin: Beats(0),
-        time_origin_us: TimeUs(1_000_000),
-    };
+    let timeline = Timeline::with_bpm(123., TimeUs(1_000_000));
     let chunks = audio.chunks(&timeline, 480).unwrap();
     assert_eq!(chunks.len(), 2);
     assert_eq!(chunks[1].seq, 1);
     assert_eq!(chunks[1].num_frames, 1);
     assert_eq!(chunks[1].begin_time_us, TimeUs(1_010_000));
     assert_eq!(chunks[1].begin_beats, timeline.to_beats(TimeUs(1_010_000)));
+    let free_chunks = audio
+        .chunks(&Timeline::real_time(TimeUs(1_000_000)), 480)
+        .unwrap();
+    assert_eq!(free_chunks[1].begin_time_us, TimeUs(1_010_000));
+    assert_eq!(free_chunks[1].begin_beats, Beats(0));
     let decoded: Vec<_> = chunks
         .iter()
         .flat_map(|c| {
@@ -140,11 +141,7 @@ fn loader_preserves_sample_rate_and_writer_pads_odd_mono_data() {
     std::fs::remove_file(path).unwrap();
     assert_eq!(audio.sample_rate, 44_100);
     assert_eq!(audio.samples, vec![1, 1, -2, -2, 3, 3]);
-    let t = Timeline {
-        tempo: Tempo::from_bpm(120.),
-        beat_origin: Beats(0),
-        time_origin_us: TimeUs(0),
-    };
+    let t = Timeline::with_bpm(120., TimeUs(0));
     let chunks = audio.chunks(&t, 2).unwrap();
     assert_eq!(chunks[1].sample_rate, 44_100);
     assert_eq!(chunks[1].begin_time_us, TimeUs(45));

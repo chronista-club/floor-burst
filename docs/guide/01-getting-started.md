@@ -59,21 +59,21 @@ cargo run -- demo --window --follow-self --beats 16 --club clubs/underground-flo
 cargo build
 ```
 
-ターミナル A — Server を起動。Ctrl-C で停止します。
+ターミナル A — Server を起動。既定は BPM を強制しない実時間 `TimeUs`（Free-Time）モードで起動し、`Ladyland` の生演奏や朗読・演劇もそのまま受け入れます（固定 BPM を初期設定したい場合のみ `--bpm 128` を付与）。Ctrl-C で停止します。
 
 ```bash
-./target/debug/floor-burst server --listen 127.0.0.1:7880 --bpm 128
+./target/debug/floor-burst server --listen 127.0.0.1:7880
 ```
 
-ターミナル B — 演者が Club と音を送ります。BPM と演奏原点が既存 Viewer にも通知されます。
+ターミナル B — 演者（`Ladyland` アプリ、または `floor-burst feed`）が音と気配を送ります。
 
 ```bash
 # 32 拍を繰り返し演奏。各周の後半で Club を交換
 ./target/debug/floor-burst feed --connect 127.0.0.1:7880 --bpm 128 --beats 32 --loop \
   --club clubs/underground-floor.kdl --swap-club clubs/live-arena.kdl
 
-# 実音源: 48kHz WAV。--beats は WAV 指定時には使いません
-./target/debug/floor-burst feed --wav /path/to/music-48k.wav --bpm 128 --loop
+# 実音源: 48kHz WAV（--bpm 省略時は Free-Time 実時間モードで .energy 共鳴とともに送出）
+./target/debug/floor-burst feed --wav /path/to/music-48k.wav --loop
 ```
 
 WAV は PCM16/24/32 または IEEE float32、mono/stereo に対応します。PCM24 はビットを保ち、PCM16 は24-bitスケールへ、PCM32/float32 は24-bitへ変換します。mono は L=R に展開します。
@@ -137,3 +137,4 @@ HUD の `[Stage | Press C]` / `[Follow | Press C]` が現在のモードです�
 - 2026-12-01: server / feed / view、複数 Viewer、WAV と実時間ペーシングの手順を追加。
 
 - 2026-12-01: 名前付き複数 Diver、WASD/矢印、C 切替、Presence の同期範囲を追記。
+- 2026-12-02: `server` / `feed --wav` の Free-Time `TimeUs` 既定動作と `.energy` / `.pulse` / `.cue` 共鳴を追記。
