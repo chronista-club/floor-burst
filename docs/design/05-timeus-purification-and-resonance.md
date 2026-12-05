@@ -51,3 +51,4 @@ flowchart LR
 ## Status log
 
 - 2026-12-02: Phase A の `TimeUs` 純化・連続音声キャッシュ保護・`.energy`/`.pulse`/`.cue` 共鳴設計を記載。
+- 2026-12-05: `v0.3.0` としてリリース。
