@@ -15,7 +15,7 @@ name = "floor-burst"
 path = "src/main.rs"
 
 [dependencies]
-club-unison = "2.4"
+club-unison = "2.5"
 club-kdl = "0.17"
 bytes = "1"
 getrandom = "0.4"
