@@ -10,7 +10,7 @@
 サーバーは単調 ID、OS 乱数の 64-bit session token、最新 pose と seq を保持する。token は本人の JoinReply だけに含め、一覧や frame には出さない。
 control handler の RAII guard が正常終了・エラー・キャンセル時に退室する。同じ control 上の二重 Join は拒否する。
 `.presence` は予約 slot。State stream で単調 revision 付き全員一覧を送る。watch の集約で途中通知が省略されても最後の一覧は保たれる。入室時は subscribe → register → snapshot の順。
-位置は `club-unison 2.4` の DatagramChannel / broadcast。KDL は `backend="datagram" channel_id=1`。ID/token/seq/finite/bounds を照合する。床は Y=0、X/Z は±20、yaw は±360度以内。表現と描画は最短角へ正規化する。
+位置は `club-unison 2.5` の DatagramChannel / broadcast。KDL は `backend="datagram" channel_id=1`。ID/token/seq/finite/bounds を照合する。床は Y=0、X/Z は±20、yaw は±360度以内。表現と描画は最短角へ正規化する。
 Viewer は一覧の revision、Diver ごとの seq を独立に保持し、古い roster が新しい pose を巻き戻さない。退室済み ID の Datagram は新しいノードを作らない。
 
 ## Interpolation / Input
@@ -44,3 +44,4 @@ Swift は自機をローカル予測表示し、他機は Rust の補間結果�
 
 - 2026-12-01: 実装・RED/GREEN・ネイティブ描画 PNG を確認。位相停止時の lifecycle、未知 ID / stale pose、法線、反転防止を検証対象に追加。
 - 2026-12-01: `v0.2.0` としてリリース（Status を Active に更新）。
+- 2026-12-05: `club-unison 2.5.0`（ECDSA P-384 + 耐量子ハイブリッド鍵交換 `X25519MLKEM768`）へ更新・全件検証。

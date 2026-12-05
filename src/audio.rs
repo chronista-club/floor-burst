@@ -125,7 +125,7 @@ impl AudioChunk {
     }
 
     pub fn end_time_us(&self) -> TimeUs {
-        TimeUs(self.begin_time_us.0 + self.duration_us())
+        TimeUs(self.begin_time_us.0.saturating_add(self.duration_us()))
     }
 
     pub fn read_sample_s24(&self, frame_idx: usize, channel: usize) -> i32 {

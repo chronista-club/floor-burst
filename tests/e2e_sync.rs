@@ -12,11 +12,7 @@ use serde_json::json;
 
 #[tokio::test]
 async fn e2e_feeder_server_viewer_synchronizes_24_48_audio_and_timed_field_state() {
-    let initial_timeline = Timeline {
-        tempo: Tempo::from_bpm(128.0),
-        beat_origin: Beats(0),
-        time_origin_us: TimeUs(1_000_000),
-    };
+    let initial_timeline = Timeline::with_bpm(128.0, TimeUs(1_000_000));
 
     // 1. Start Field Server (BurstServer) on localhost ephemeral UDP port
     let server = BurstServer::start("127.0.0.1:0", initial_timeline)
@@ -131,11 +127,7 @@ async fn e2e_quic_to_real_macos_coreaudio_hardware_callback_synchronizes_state()
 
     let tb = MachTimebase::system();
     let initial_origin_us = tb.now_micros();
-    let initial_timeline = Timeline {
-        tempo: Tempo::from_bpm(128.0),
-        beat_origin: Beats(0),
-        time_origin_us: TimeUs(initial_origin_us),
-    };
+    let initial_timeline = Timeline::with_bpm(128.0, TimeUs(initial_origin_us));
 
     let server = BurstServer::start("127.0.0.1:0", initial_timeline)
         .await
@@ -230,11 +222,7 @@ async fn e2e_replaceable_club_blueprint_swaps_entities_and_cameras_on_beat_drop(
     let arena_kdl = include_str!("../clubs/live-arena.kdl");
     let fallback_club = ClubBlueprint::parse_kdl(underground_kdl).unwrap();
 
-    let timeline = Timeline {
-        tempo: Tempo::from_bpm(120.0), // 500_000 us per beat
-        beat_origin: Beats(0),
-        time_origin_us: TimeUs(1_000_000),
-    };
+    let timeline = Timeline::with_bpm(120.0, TimeUs(1_000_000));
 
     let server = BurstServer::start("127.0.0.1:0", timeline)
         .await
@@ -327,13 +315,9 @@ async fn e2e_replaceable_club_blueprint_swaps_entities_and_cameras_on_beat_drop(
 // Memory: mem_1ChaRYA6npD2rGb3zUmGsi
 #[tokio::test]
 async fn e2e_timeline_update_reaches_existing_and_late_viewers() {
-    let initial = Timeline {
-        tempo: Tempo::from_bpm(128.),
-        beat_origin: Beats(0),
-        time_origin_us: TimeUs(1_000_000),
-    };
+    let initial = Timeline::with_bpm(128., TimeUs(1_000_000));
     let updated = Timeline {
-        tempo: Tempo::from_bpm(100.),
+        tempo: Some(Tempo::from_bpm(100.)),
         beat_origin: Beats(2_000_000),
         time_origin_us: TimeUs(2_000_000),
     };
@@ -355,7 +339,7 @@ async fn e2e_timeline_update_reaches_existing_and_late_viewers() {
         .unwrap();
     assert_eq!(late.timeline(), updated);
     let invalid = Timeline {
-        tempo: Tempo { micros_per_beat: 0 },
+        tempo: Some(Tempo { micros_per_beat: 0 }),
         ..updated
     };
     assert!(feeder.set_timeline(invalid).await.is_err());
@@ -370,16 +354,8 @@ async fn e2e_timeline_update_reaches_existing_and_late_viewers() {
 async fn e2e_late_join_wav_replays_cache_then_live_with_identical_audio_and_scene() {
     use floor_burst::club::{CLUB_BLUEPRINT_SLOT, ClubBlueprint};
     use floor_burst::wav::{read_wav_file, write_s24le_wav};
-    let initial = Timeline {
-        tempo: Tempo::from_bpm(128.),
-        beat_origin: Beats(0),
-        time_origin_us: TimeUs(0),
-    };
-    let timeline = Timeline {
-        tempo: Tempo::from_bpm(120.),
-        time_origin_us: TimeUs(1_000_000),
-        ..initial
-    };
+    let initial = Timeline::with_bpm(128., TimeUs(0));
+    let timeline = Timeline::with_bpm(120., TimeUs(1_000_000));
     let server = BurstServer::start("127.0.0.1:0", initial).await.unwrap();
     let feeder = BurstFeeder::connect(server.local_addr()).await.unwrap();
     let mut first = BurstViewer::join(server.local_addr(), 40_000)
@@ -520,11 +496,7 @@ async fn e2e_late_join_wav_replays_cache_then_live_with_identical_audio_and_scen
 #[tokio::test]
 async fn e2e_audio_cache_is_bounded_and_accepts_sequence_restart() {
     use floor_burst::transport::RECENT_AUDIO_CHUNKS;
-    let initial = Timeline {
-        tempo: Tempo::from_bpm(128.),
-        beat_origin: Beats(0),
-        time_origin_us: TimeUs(1_000_000),
-    };
+    let initial = Timeline::with_bpm(128., TimeUs(1_000_000));
     let server = BurstServer::start("127.0.0.1:0", initial).await.unwrap();
     let feeder = BurstFeeder::connect(server.local_addr()).await.unwrap();
     for seq in 0..70 {
@@ -594,11 +566,7 @@ async fn e2e_audio_cache_is_bounded_and_accepts_sequence_restart() {
 
 #[tokio::test]
 async fn e2e_join_during_ingest_has_no_gap_or_duplicate_at_snapshot_boundary() {
-    let timeline = Timeline {
-        tempo: Tempo::from_bpm(120.),
-        beat_origin: Beats(0),
-        time_origin_us: TimeUs(1_000_000),
-    };
+    let timeline = Timeline::with_bpm(120., TimeUs(1_000_000));
     let server = BurstServer::start("127.0.0.1:0", timeline).await.unwrap();
     let feeder = BurstFeeder::connect(server.local_addr()).await.unwrap();
     let send = async {
@@ -645,11 +613,7 @@ async fn e2e_join_during_ingest_has_no_gap_or_duplicate_at_snapshot_boundary() {
 #[tokio::test]
 async fn e2e_mute_playhead_reclaims_audio_beyond_queue_capacity() {
     use floor_burst::transport::DEFAULT_AUDIO_QUEUE_CAPACITY;
-    let timeline = Timeline {
-        tempo: Tempo::from_bpm(120.),
-        beat_origin: Beats(0),
-        time_origin_us: TimeUs(1_000_000),
-    };
+    let timeline = Timeline::with_bpm(120., TimeUs(1_000_000));
     let server = BurstServer::start("127.0.0.1:0", timeline).await.unwrap();
     let feeder = BurstFeeder::connect(server.local_addr()).await.unwrap();
     let mut viewer = BurstViewer::join(server.local_addr(), 40_000)
@@ -688,11 +652,7 @@ async fn e2e_mute_playhead_reclaims_audio_beyond_queue_capacity() {
 
 #[tokio::test]
 async fn e2e_wait_helpers_do_not_report_receipt_after_server_disconnect() {
-    let timeline = Timeline {
-        tempo: Tempo::from_bpm(120.),
-        beat_origin: Beats(0),
-        time_origin_us: TimeUs(0),
-    };
+    let timeline = Timeline::with_bpm(120., TimeUs(0));
     let server = BurstServer::start("127.0.0.1:0", timeline).await.unwrap();
     let viewer = BurstViewer::join(server.local_addr(), 0).await.unwrap();
     server.shutdown().await;
@@ -709,4 +669,124 @@ async fn e2e_wait_helpers_do_not_report_receipt_after_server_disconnect() {
             .is_err()
     );
     viewer.close().await;
+}
+
+// Memory: mem_1Chc6NFZiiBVWEyFavb9Eg
+#[tokio::test]
+async fn e2e_free_time_ladyland_signals_and_live_set_timeline_keep_audio_and_scene_in_sync() {
+    use floor_burst::club::ClubBlueprint;
+    use floor_burst::signals::{CUE_SLOT, ENERGY_SLOT, PULSE_SLOT};
+
+    let club = ClubBlueprint::parse_kdl(include_str!("../clubs/underground-floor.kdl")).unwrap();
+    let server = BurstServer::start("127.0.0.1:0", Timeline::real_time(TimeUs(1_000_000)))
+        .await
+        .unwrap();
+    let feeder = BurstFeeder::connect(server.local_addr()).await.unwrap();
+    let mut first = BurstViewer::join(server.local_addr(), 0).await.unwrap();
+    assert_eq!(first.timeline(), Timeline::real_time(TimeUs(1_000_000)));
+
+    // Ladyland streams 3 contiguous 10ms chunks in pure Free-Time + .energy / .pulse (bpm: null) / .cue
+    for seq in 0..3_u64 {
+        let begin = TimeUs(1_000_000 + seq as i64 * 10_000);
+        let samples = vec![250_000_i32 + seq as i32 * 50_000; 960];
+        let chunk = AudioChunk::from_s24_frames(seq, begin, Beats(0), 48_000, 2, &samples);
+        feeder.feed_audio(&chunk).await.unwrap();
+    }
+    feeder
+        .feed_state(
+            PULSE_SLOT,
+            TimeUs(1_000_000),
+            json!({ "bpm": null, "playing": true, "story_beat": null }),
+        )
+        .await
+        .unwrap();
+    feeder
+        .feed_state(
+            ENERGY_SLOT,
+            TimeUs(1_020_000),
+            json!({
+                "rms": 0.42,
+                "peak": 0.88,
+                "selected_track": 1,
+                "active_tracks": [
+                    { "track": 1, "name": "Keys", "level": 0.6, "color": "#36d6ff" }
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    feeder
+        .feed_state(
+            CUE_SLOT,
+            TimeUs(1_020_000),
+            json!({ "kind": "drop", "label": "Drop" }),
+        )
+        .await
+        .unwrap();
+
+    // Live SetTimeline re-anchors Free-Time origin at the contiguous audio horizon (1_030_000 us)
+    feeder
+        .set_timeline(Timeline::real_time(TimeUs(1_030_000)))
+        .await
+        .unwrap();
+
+    // Late Joiner arrives right after SetTimeline and must still receive the 3 cached contiguous chunks!
+    let mut late = BurstViewer::join(server.local_addr(), 0).await.unwrap();
+    let chunk3 =
+        AudioChunk::from_s24_frames(3, TimeUs(1_030_000), Beats(0), 48_000, 2, &[400_000; 960]);
+    feeder.feed_audio(&chunk3).await.unwrap();
+    feeder
+        .feed_state(
+            ENERGY_SLOT,
+            TimeUs(1_030_000),
+            json!({
+                "rms": 0.48,
+                "peak": 0.92,
+                "selected_track": 1,
+                "active_tracks": [
+                    { "track": 1, "name": "Keys", "level": 0.65, "color": "#36d6ff" }
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+
+    first
+        .wait_for_audio_chunks(4, Duration::from_secs(2))
+        .await
+        .unwrap();
+    late.wait_for_audio_chunks(4, Duration::from_secs(2))
+        .await
+        .unwrap();
+    first
+        .wait_for_pending_state(Duration::from_secs(2))
+        .await
+        .unwrap();
+    late.wait_for_pending_state(Duration::from_secs(2))
+        .await
+        .unwrap();
+
+    let mut out_a = vec![0.0_f32; 960];
+    let mut out_b = vec![0.0_f32; 960];
+    for i in 0..4_i64 {
+        let t = 1_000_000 + i * 10_000;
+        assert_eq!(first.render_coreaudio_frame(t, 0, &mut out_a), 480);
+        assert_eq!(late.render_coreaudio_frame(t, 0, &mut out_b), 480);
+        assert_eq!(out_a, out_b, "seamless audio match at chunk {i}");
+    }
+
+    let mut scene_a = first.evaluate_current_scene(&club);
+    let mut scene_b = late.evaluate_current_scene(&club);
+    for d in scene_a.divers.iter_mut().chain(scene_b.divers.iter_mut()) {
+        d.is_self = false;
+    }
+    assert_eq!(scene_a, scene_b);
+    assert_eq!(scene_a.tempo_bpm, None);
+    assert_eq!(scene_a.cue.as_ref().map(|c| c.kind.as_str()), Some("drop"));
+    assert!(scene_a.energy.as_ref().unwrap().rms > 0.4);
+
+    first.close().await;
+    late.close().await;
+    feeder.close().await;
+    server.shutdown().await;
 }

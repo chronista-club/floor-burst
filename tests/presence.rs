@@ -1,20 +1,13 @@
 // Memory: mem_1Chabj6D7EXF5maDguFD2U
-use floor_burst::timeline::{Beats, Tempo, TimeUs, Timeline};
+use floor_burst::timeline::{TimeUs, Timeline};
 use floor_burst::transport::{BurstServer, CONTROL_CHANNEL, METHOD_JOIN};
 use unison::network::ProtocolClient;
 
 #[tokio::test]
 async fn empty_join_creates_guest_with_private_token_and_roster() {
-    let server = BurstServer::start(
-        "127.0.0.1:0",
-        Timeline {
-            tempo: Tempo::from_bpm(120.),
-            beat_origin: Beats(0),
-            time_origin_us: TimeUs(0),
-        },
-    )
-    .await
-    .unwrap();
+    let server = BurstServer::start("127.0.0.1:0", Timeline::real_time(TimeUs(0)))
+        .await
+        .unwrap();
     let client = ProtocolClient::insecure_localhost().unwrap();
     client
         .connect(&server.local_addr().to_string())
@@ -44,16 +37,9 @@ async fn empty_join_creates_guest_with_private_token_and_roster() {
 
 #[tokio::test]
 async fn datagram_moves_are_broadcast_and_late_join_gets_latest_pose() {
-    let server = BurstServer::start(
-        "127.0.0.1:0",
-        Timeline {
-            tempo: Tempo::from_bpm(120.),
-            beat_origin: Beats(0),
-            time_origin_us: TimeUs(0),
-        },
-    )
-    .await
-    .unwrap();
+    let server = BurstServer::start("127.0.0.1:0", Timeline::real_time(TimeUs(0)))
+        .await
+        .unwrap();
     let client = ProtocolClient::insecure_localhost().unwrap();
     client
         .connect(&server.local_addr().to_string())
@@ -98,16 +84,9 @@ async fn datagram_moves_are_broadcast_and_late_join_gets_latest_pose() {
 async fn viewer_scene_tracks_reliable_join_and_leave() {
     use floor_burst::{club::ClubBlueprint, transport::BurstViewer};
     let club = ClubBlueprint::parse_kdl(include_str!("../clubs/underground-floor.kdl")).unwrap();
-    let server = BurstServer::start(
-        "127.0.0.1:0",
-        Timeline {
-            tempo: Tempo::from_bpm(120.),
-            beat_origin: Beats(0),
-            time_origin_us: TimeUs(0),
-        },
-    )
-    .await
-    .unwrap();
+    let server = BurstServer::start("127.0.0.1:0", Timeline::real_time(TimeUs(0)))
+        .await
+        .unwrap();
     let first = BurstViewer::join(server.local_addr(), 0).await.unwrap();
     let second = BurstViewer::join(server.local_addr(), 0).await.unwrap();
     let joined = tokio::time::timeout(std::time::Duration::from_secs(1), async {
@@ -152,16 +131,9 @@ async fn viewer_scene_tracks_reliable_join_and_leave() {
 
 #[tokio::test]
 async fn forged_stale_and_out_of_bounds_moves_do_not_change_pose() {
-    let server = BurstServer::start(
-        "127.0.0.1:0",
-        Timeline {
-            tempo: Tempo::from_bpm(120.),
-            beat_origin: Beats(0),
-            time_origin_us: TimeUs(0),
-        },
-    )
-    .await
-    .unwrap();
+    let server = BurstServer::start("127.0.0.1:0", Timeline::real_time(TimeUs(0)))
+        .await
+        .unwrap();
     let client = ProtocolClient::insecure_localhost().unwrap();
     client
         .connect(&server.local_addr().to_string())
@@ -228,16 +200,9 @@ async fn forged_stale_and_out_of_bounds_moves_do_not_change_pose() {
 async fn named_viewers_send_pose_and_disconnect_without_a_leave_message() {
     use floor_burst::{club::ClubBlueprint, transport::BurstViewer};
     let club = ClubBlueprint::parse_kdl(include_str!("../clubs/underground-floor.kdl")).unwrap();
-    let server = BurstServer::start(
-        "127.0.0.1:0",
-        Timeline {
-            tempo: Tempo::from_bpm(120.),
-            beat_origin: Beats(0),
-            time_origin_us: TimeUs(0),
-        },
-    )
-    .await
-    .unwrap();
+    let server = BurstServer::start("127.0.0.1:0", Timeline::real_time(TimeUs(0)))
+        .await
+        .unwrap();
     let first = BurstViewer::join_as(server.local_addr(), 0, Some("mako".into()))
         .await
         .unwrap();
@@ -318,16 +283,9 @@ async fn schema_discovery_accepts_presence_and_feeder_cannot_forge_roster() {
         .enable_discovery(FLOOR_BURST_KDL)
         .await
         .expect("schema including datagram channel parses");
-    let server = BurstServer::start(
-        "127.0.0.1:0",
-        Timeline {
-            tempo: Tempo::from_bpm(120.),
-            beat_origin: Beats(0),
-            time_origin_us: TimeUs(0),
-        },
-    )
-    .await
-    .unwrap();
+    let server = BurstServer::start("127.0.0.1:0", Timeline::real_time(TimeUs(0)))
+        .await
+        .unwrap();
     let feeder = BurstFeeder::connect(server.local_addr()).await.unwrap();
     assert!(
         feeder

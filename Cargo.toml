@@ -1,6 +1,6 @@
 [package]
 name = "floor-burst"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/chronista-club/floor-burst"
@@ -15,7 +15,7 @@ name = "floor-burst"
 path = "src/main.rs"
 
 [dependencies]
-club-unison = "2.4"
+club-unison = "2.5"
 club-kdl = "0.17"
 bytes = "1"
 getrandom = "0.4"

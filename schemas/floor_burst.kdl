@@ -28,16 +28,16 @@ protocol "floor-burst" version="0.1.0" {
             }
         }
 
-        request "SetTimeline" description="Set performance Timeline and notify existing Viewers via reserved .timeline slot." {
-            field "tempo" type="json" required=#true
-            field "beat_origin" type="int" required=#true
+        request "SetTimeline" description="Set performance Timeline (real-time TimeUs origin + optional Tempo) and notify existing Viewers via reserved .timeline slot." {
+            field "tempo" type="json" required=#false
+            field "beat_origin" type="int" required=#false
             field "time_origin_us" type="int" required=#true
             returns "SetTimelineReply" {
                 field "ok" type="bool"
             }
         }
 
-        request "FeedState" description="Feed a timed spatial state update from Feeder." {
+        request "FeedState" description="Feed a timed spatial or resonance signal update (.energy, .pulse, .cue, .club, stage, laser, camera, etc.) at exact at_time_us." {
             field "slot" type="string" required=#true
             field "at_time_us" type="int" required=#true
             field "value" type="json" required=#true

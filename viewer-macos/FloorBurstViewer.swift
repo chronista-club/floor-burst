@@ -71,22 +71,55 @@ struct AvatarMeshMessage: Decodable {
     let mesh: AvatarMesh
 }
 
+struct EnergySignal: Decodable {
+    let rms: Double
+    let peak: Double
+}
+
+struct CueSignal: Decodable {
+    let kind: String
+    let label: String
+    let at_time_us: Int64?
+}
+
 struct EvaluatedSceneFrame: Decodable {
     let club_name: String
     let owner: String
     let ambient: AmbientSpec
     let playhead_time_us: Int64
+    let elapsed_sec: Double?
+    let tempo_bpm: Double?
     let beat: Double
     let beat_phase: Double
+    let energy: EnergySignal?
+    let cue: CueSignal?
     let active_camera: EvaluatedCamera
     let entities: [EvaluatedEntity]
     let divers: [EvaluatedDiver]?
     let follow_self: Bool?
 }
 
-// Memory: mem_1Chabj6D7EXF5maDguFD2U, mem_1ChaorEGt2HqhwC65GagKc
+// Memory: mem_1Chabj6D7EXF5maDguFD2U, mem_1ChaorEGt2HqhwC65GagKc, mem_1Chc6NFZiiBVWEyFavb9Eg
 func effectiveFieldOfView(stageFov: Double, followSelf: Bool) -> CGFloat {
     followSelf ? 55.0 : CGFloat(stageFov)
+}
+
+func formatTimelineBannerSegment(tempoBpm: Double?, beat: Double, elapsedSec: Double?) -> String {
+    if tempoBpm != nil {
+        return String(format: "BEAT: %5.2f", beat + 1.0)
+    }
+    return String(format: "TIME: %4.1fs [FREE]", max(elapsedSec ?? 0.0, 0.0))
+}
+
+func activeCueBadge(cue: CueSignal?, playheadTimeUs: Int64) -> String? {
+    guard let cue = cue else { return nil }
+    if let at = cue.at_time_us {
+        let (delta, overflow) = playheadTimeUs.subtractingReportingOverflow(at)
+        if overflow || delta < 0 || delta > 2_000_000 {
+            return nil
+        }
+    }
+    return cue.label.isEmpty ? cue.kind : cue.label
 }
 
 struct MoveEvent: Encodable {
@@ -334,16 +367,18 @@ final class ViewerController: NSObject {
                 lastPoseTime = now
             }
         }
-        updateDivers(divers, beatPhase: frame.beat_phase)
+        updateDivers(divers, beatPhase: frame.beat_phase, energyRms: frame.energy?.rms ?? 0.0)
         let bg = colorFromHex(frame.ambient.color)
         scene.background.contents = bg
-        window.title = "floor-burst — Club: \(frame.club_name) (Owner: \(frame.owner)) | Beat \(String(format: "%.2f", frame.beat))"
+        let timeSegment = formatTimelineBannerSegment(tempoBpm: frame.tempo_bpm, beat: frame.beat, elapsedSec: frame.elapsed_sec)
+        let cueSegment = activeCueBadge(cue: frame.cue, playheadTimeUs: frame.playhead_time_us).map { "   |   CUE: \($0)" } ?? ""
+        window.title = "floor-burst — Club: \(frame.club_name) (Owner: \(frame.owner)) | \(timeSegment)"
         hudLabel.stringValue = String(
-            format: "  CLUB: %@ (@%@)   |   BEAT: %6.2f (phase %.2f)   |   CAM: %@   |   PLAYHEAD: %lld us (24-bit/48kHz CoreAudio)",
+            format: "  CLUB: %@ (@%@)   |   %@%@   |   CAM: %@   |   PLAYHEAD: %lld us (24-bit/48kHz CoreAudio)",
             frame.club_name,
             frame.owner,
-            frame.beat,
-            frame.beat_phase,
+            timeSegment,
+            cueSegment,
             scnView.controls.followSelf ? "follow-self [Follow | Press C]" : "\(frame.active_camera.id) [Stage | Press C]",
             frame.playhead_time_us
         )
@@ -478,7 +513,7 @@ final class ViewerController: NSObject {
         }
     }
 
-    func updateDivers(_ divers: [EvaluatedDiver], beatPhase: Double) {
+    func updateDivers(_ divers: [EvaluatedDiver], beatPhase: Double, energyRms: Double) {
         let incoming = Set(divers.map { $0.diver_id })
         for id in Array(diverNodes.keys) where !incoming.contains(id) {
             diverNodes.removeValue(forKey: id)?.removeFromParentNode()
@@ -523,7 +558,8 @@ final class ViewerController: NSObject {
                 diverNodes[diver.diver_id] = root
             }
             let p = diver.is_self ? (scnView.controls.position ?? SIMD3(diver.pos[0], diver.pos[1], diver.pos[2])) : SIMD3(diver.pos[0], diver.pos[1], diver.pos[2])
-            root.position = SCNVector3(p.x, p.y + 0.46 + 0.045 * sin(beatPhase * 2 * Double.pi), p.z)
+            let hoverAmp = 0.045 + min(max(energyRms, 0.0), 1.0) * 0.04
+            root.position = SCNVector3(p.x, p.y + 0.46 + hoverAmp * sin(beatPhase * 2 * Double.pi), p.z)
             let yaw = diver.is_self ? scnView.controls.yaw : diver.yaw_deg
             root.childNode(withName: "body", recursively: false)?.eulerAngles.y = CGFloat(yaw * Double.pi / 180)
         }
@@ -552,11 +588,12 @@ final class ViewerController: NSObject {
         path.lineWidth = 1.5
         path.stroke()
 
+        let hudTimeSegment = formatTimelineBannerSegment(tempoBpm: frame.tempo_bpm, beat: frame.beat, elapsedSec: frame.elapsed_sec)
         let hudText = String(
-            format: "FLOOR-BURST  |  CLUB: %@ (@%@)  |  BEAT: %5.2f  |  CAM: %@  |  24-bit / 48kHz CoreAudio Sync",
+            format: "FLOOR-BURST  |  CLUB: %@ (@%@)  |  %@  |  CAM: %@  |  24-bit / 48kHz CoreAudio Sync",
             frame.club_name,
             frame.owner,
-            frame.beat + 1.0,
+            hudTimeSegment,
             scnView.controls.followSelf ? "follow-self [C]" : "\(frame.active_camera.id) [C]"
         )
         let paragraph = NSMutableParagraphStyle()
@@ -638,9 +675,15 @@ frameDriven.syncFrame(own: ownBeat0, frameFollowSelf: nil)
 precondition(frameDriven.position == localPosAfterStep, "local WASD pose is never overwritten by echoed server pose")
 precondition(effectiveFieldOfView(stageFov: 38.0, followSelf: true) == 55.0, "Follow-Self keeps steady 55 deg FOV")
 precondition(effectiveFieldOfView(stageFov: 38.0, followSelf: false) == 38.0, "Stage camera preserves blueprint FOV")
-let longestHud = "FLOOR-BURST  |  CLUB: starlight-arena (@knight-order)  |  BEAT: 16.00  |  CAM: follow-self [C]  |  24-bit / 48kHz CoreAudio Sync" as NSString
+let longestHud = "FLOOR-BURST  |  CLUB: starlight-arena (@knight-order)  |  TIME: 99.9s [FREE]  |  CAM: follow-self [C]  |  24-bit / 48kHz CoreAudio Sync" as NSString
 let hudWidth = longestHud.size(withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: 12.2, weight: .bold)]).width
 precondition(hudWidth <= 1120 - 68, "HUD banner fits on a single line without wrapping")
+precondition(formatTimelineBannerSegment(tempoBpm: nil, beat: 0.0, elapsedSec: 12.4) == "TIME: 12.4s [FREE]", "Free-Time omits fake beat counter")
+precondition(formatTimelineBannerSegment(tempoBpm: 128.0, beat: 3.0, elapsedSec: 1.5) == "BEAT:  4.00", "Tempo mode formats 1-based beat")
+precondition(activeCueBadge(cue: CueSignal(kind: "drop", label: "Drop", at_time_us: 1_000_000), playheadTimeUs: 2_500_000) == "Drop", "Recent cue badge is active")
+precondition(activeCueBadge(cue: CueSignal(kind: "drop", label: "Drop", at_time_us: 1_000_000), playheadTimeUs: 4_000_000) == nil, "Expired cue badge clears after 2s")
+precondition(activeCueBadge(cue: CueSignal(kind: "drop", label: "Drop", at_time_us: 2_000_000), playheadTimeUs: 1_500_000) == nil, "Future cue badge is not shown prematurely")
+precondition(activeCueBadge(cue: CueSignal(kind: "drop", label: "Drop", at_time_us: Int64.max), playheadTimeUs: Int64.min) == nil, "Extreme cue timestamp subtraction does not trap")
 print("Viewer contract tests passed: controls, geometry normals, and lifecycle")
 #else
 let app = NSApplication.shared

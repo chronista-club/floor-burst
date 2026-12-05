@@ -10,10 +10,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use floor_burst::audio::{AudioChunk, DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE, S24_MAX};
+use floor_burst::audio::{AudioChunk, DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE, S24_MAX, s24_to_f32};
 use floor_burst::club::{CLUB_BLUEPRINT_SLOT, ClubBlueprint, evaluate_scene};
 use floor_burst::macos_audio::MachTimebase;
-use floor_burst::timeline::{Beats, MICROBEATS_PER_BEAT, Tempo, TimeUs, Timeline};
+use floor_burst::signals::{ENERGY_SLOT, EnergySignal};
+use floor_burst::timeline::{Beats, MICROBEATS_PER_BEAT, TimeUs, Timeline};
 use floor_burst::transport::{BurstFeeder, BurstServer, BurstViewer};
 use floor_burst::wav::write_s24le_wav;
 use serde_json::json;
@@ -30,12 +31,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 中継サーバーを Ctrl-C まで実行
+    /// 中継サーバーを Ctrl-C まで実行（--bpm 省略時は Free-Time 実時間 TimeUs モード）
     Server {
         #[arg(long, default_value = "127.0.0.1:7880")]
         listen: String,
-        #[arg(long, default_value_t = 128.0, value_parser = parse_bpm)]
-        bpm: f64,
+        #[arg(long, value_parser = parse_bpm)]
+        bpm: Option<f64>,
     },
     /// Club と WAV または内蔵シンセを実時間で送出
     Feed(FeedArgs),
@@ -79,8 +80,9 @@ struct FeedArgs {
     swap_club: Option<PathBuf>,
     #[arg(long)]
     wav: Option<PathBuf>,
-    #[arg(long, default_value_t = 128.0, value_parser = parse_bpm)]
-    bpm: f64,
+    /// テンポ（WAV 送出時は省略で Free-Time 実時間モード、シンセ送出時は省略時 128 BPM）
+    #[arg(long, value_parser = parse_bpm)]
+    bpm: Option<f64>,
     #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u32).range(1..))]
     beats: u32,
     #[arg(long = "loop")]
@@ -114,11 +116,11 @@ fn parse_bpm(value: &str) -> std::result::Result<f64, String> {
     Ok(bpm)
 }
 
-async fn run_server(listen: &str, bpm: f64) -> Result<()> {
-    let timeline = Timeline {
-        tempo: Tempo::from_bpm(bpm),
-        beat_origin: Beats(0),
-        time_origin_us: TimeUs(MachTimebase::system().now_micros()),
+async fn run_server(listen: &str, bpm: Option<f64>) -> Result<()> {
+    let now = TimeUs(MachTimebase::system().now_micros());
+    let timeline = match bpm {
+        Some(bpm) => Timeline::with_bpm(bpm, now),
+        None => Timeline::real_time(now),
     };
     let server = BurstServer::start(listen, timeline).await?;
     // Register the signal handler before announcing readiness.
@@ -129,10 +131,16 @@ async fn run_server(listen: &str, bpm: f64) -> Result<()> {
         signal = &mut stop => { server.shutdown().await; return signal.map_err(Into::into); }
         _ = std::future::ready(()) => {}
     }
-    println!(
-        "floor-burst Server listening on {} (BPM: {bpm})",
-        server.local_addr()
-    );
+    match bpm {
+        Some(bpm) => println!(
+            "floor-burst Server listening on {} (BPM: {bpm})",
+            server.local_addr()
+        ),
+        None => println!(
+            "floor-burst Server listening on {} (TimeUs Free-Time)",
+            server.local_addr()
+        ),
+    }
     let result = stop.await;
     server.shutdown().await;
     result.map_err(Into::into)
@@ -178,28 +186,33 @@ async fn run_feed(args: FeedArgs) -> Result<()> {
         );
     }
     let feeder = BurstFeeder::connect(args.connect).await?;
-    let timeline = Timeline {
-        tempo: Tempo::from_bpm(args.bpm),
-        beat_origin: Beats(0),
-        time_origin_us: TimeUs(MachTimebase::system().now_micros() + 120_000),
+    let origin = TimeUs(MachTimebase::system().now_micros() + 120_000);
+    let effective_bpm = if wav.is_some() {
+        args.bpm
+    } else {
+        Some(args.bpm.unwrap_or(128.0))
+    };
+    let timeline = match effective_bpm {
+        Some(bpm) => Timeline::with_bpm(bpm, origin),
+        None => Timeline::real_time(origin),
     };
     let total_frames = wav.as_ref().map_or_else(
         || {
-            ((u128::from(args.beats)
-                * timeline.tempo.micros_per_beat as u128
-                * u128::from(DEFAULT_SAMPLE_RATE))
+            let micros_per_beat = timeline.tempo.expect("synth has BPM").micros_per_beat as u128;
+            ((u128::from(args.beats) * micros_per_beat * u128::from(DEFAULT_SAMPLE_RATE))
                 / 1_000_000) as u64
         },
         |audio| (audio.samples.len() / 2) as u64,
     );
     let result = async {
         feeder.set_timeline(timeline).await?;
+        let tempo_desc =
+            effective_bpm.map_or_else(|| "Free-Time".to_string(), |b| format!("{b} BPM"));
         println!(
-            "Perform: {} at {} BPM, {} frames{}",
+            "Perform: {} ({tempo_desc}), {} frames{}",
             args.wav
                 .as_ref()
                 .map_or("synth".into(), |p| p.display().to_string()),
-            args.bpm,
             total_frames,
             if args.repeat { " (loop)" } else { "" }
         );
@@ -222,9 +235,11 @@ async fn run_feed(args: FeedArgs) -> Result<()> {
                 let begin = frame_time(&timeline, cycle_start + offset);
                 wait_until_host(begin.0 - SEND_LEAD_US).await;
                 // Cues are sent only alongside the audio horizon, never the entire performance.
-                while timeline.from_beats(Beats(next_beat * MICROBEATS_PER_BEAT)) <= begin {
-                    send_beat_cue(&feeder, &timeline, next_beat).await?;
-                    next_beat += 1;
+                if timeline.tempo.is_some() {
+                    while timeline.from_beats(Beats(next_beat * MICROBEATS_PER_BEAT)) <= begin {
+                        send_beat_cue(&feeder, &timeline, next_beat).await?;
+                        next_beat += 1;
+                    }
                 }
                 if !swapped && begin >= swap_time {
                     if let Some(kdl) = &swap {
@@ -238,14 +253,16 @@ async fn run_feed(args: FeedArgs) -> Result<()> {
                 let samples = if let Some(audio) = &wav {
                     audio.samples[(offset * 2) as usize..((offset + frames) * 2) as usize].to_vec()
                 } else {
+                    let micros_per_beat =
+                        timeline.tempo.expect("synth has BPM").micros_per_beat as f64;
                     let mut samples = Vec::with_capacity(frames as usize * 2);
                     for frame in offset..offset + frames {
                         let relative_us =
                             frame as f64 * 1_000_000.0 / f64::from(DEFAULT_SAMPLE_RATE);
-                        let beat_pos = relative_us / timeline.tempo.micros_per_beat as f64;
+                        let beat_pos = relative_us / micros_per_beat;
                         let (l, r) = synthesize_club_frame_s24(
                             beat_pos,
-                            beat_pos.fract() * timeline.tempo.micros_per_beat as f64 / 1_000_000.0,
+                            beat_pos.fract() * micros_per_beat / 1_000_000.0,
                             beat_pos.floor() as u32,
                             args.beats,
                         );
@@ -253,6 +270,25 @@ async fn run_feed(args: FeedArgs) -> Result<()> {
                     }
                     samples
                 };
+                if seq % 10 == 0 && !samples.is_empty() {
+                    let mut sq_sum = 0.0_f64;
+                    let mut peak = 0.0_f64;
+                    for &s in &samples {
+                        let v = f64::from(s24_to_f32(s).abs());
+                        sq_sum += v * v;
+                        peak = peak.max(v);
+                    }
+                    let rms = (sq_sum / (samples.len() as f64)).sqrt();
+                    let sig = EnergySignal {
+                        rms,
+                        peak,
+                        selected_track: 0,
+                        active_tracks: Vec::new(),
+                    };
+                    feeder
+                        .feed_state(ENERGY_SLOT, begin, serde_json::to_value(sig)?)
+                        .await?;
+                }
                 let chunk = AudioChunk::from_s24_frames(
                     seq,
                     begin,
@@ -268,9 +304,11 @@ async fn run_feed(args: FeedArgs) -> Result<()> {
             let end = frame_time(&timeline, cycle_start + total_frames);
             // A very short WAV may have its swap/cue inside the last partial chunk.
             wait_until_host(end.0 - SEND_LEAD_US).await;
-            while timeline.from_beats(Beats(next_beat * MICROBEATS_PER_BEAT)) < end {
-                send_beat_cue(&feeder, &timeline, next_beat).await?;
-                next_beat += 1;
+            if timeline.tempo.is_some() {
+                while timeline.from_beats(Beats(next_beat * MICROBEATS_PER_BEAT)) < end {
+                    send_beat_cue(&feeder, &timeline, next_beat).await?;
+                    next_beat += 1;
+                }
             }
             if !swapped && let Some(kdl) = &swap {
                 feeder
@@ -384,13 +422,30 @@ async fn run_view(args: ViewArgs) -> Result<()> {
                         break;
                     }
                 }
-                let beat = frame.beat.floor() as i64;
-                if last_beat != Some(beat) {
-                    println!(
-                        "club='{}' beat={:.2} camera='{}' playhead={}us",
-                        frame.club_name, frame.beat, frame.active_camera.id, frame.playhead_time_us
-                    );
-                    last_beat = Some(beat);
+                if frame.tempo_bpm.is_some() {
+                    let beat = frame.beat.floor() as i64;
+                    if last_beat != Some(beat) {
+                        println!(
+                            "club='{}' beat={:.2} camera='{}' playhead={}us",
+                            frame.club_name,
+                            frame.beat,
+                            frame.active_camera.id,
+                            frame.playhead_time_us
+                        );
+                        last_beat = Some(beat);
+                    }
+                } else {
+                    let sec = frame.elapsed_sec.floor() as i64;
+                    if last_beat != Some(sec) {
+                        println!(
+                            "club='{}' time={:.2}s(free) camera='{}' playhead={}us",
+                            frame.club_name,
+                            frame.elapsed_sec,
+                            frame.active_camera.id,
+                            frame.playhead_time_us
+                        );
+                        last_beat = Some(sec);
+                    }
                 }
             }
             Ok::<_, anyhow::Error>(())
@@ -730,11 +785,8 @@ async fn run_demo(
 
     let tb = MachTimebase::system();
     let origin_us = tb.now_micros() + 100_000;
-    let timeline = Timeline {
-        tempo: Tempo::from_bpm(bpm),
-        beat_origin: Beats(0),
-        time_origin_us: TimeUs(origin_us),
-    };
+    let timeline = Timeline::with_bpm(bpm, TimeUs(origin_us));
+    let micros_per_beat = timeline.tempo.expect("demo uses BPM").micros_per_beat;
 
     let server = BurstServer::start("127.0.0.1:0", timeline).await?;
     let addr = server.local_addr();
@@ -840,7 +892,7 @@ async fn run_demo(
     }
 
     // Stream 24-bit / 48kHz AudioChunks (10ms = 480 stereo frames each) over QUIC Reliable Audio Lane
-    let total_duration_us = (total_beats as i64) * timeline.tempo.micros_per_beat;
+    let total_duration_us = (total_beats as i64) * micros_per_beat;
     let num_chunks = ((total_duration_us / 10_000) as u64).max(1);
     let frames_per_chunk = 480_usize;
     let mut all_recorded_s24: Vec<i32> = if record_mp4.is_some() {
@@ -858,8 +910,7 @@ async fn run_demo(
             let beats = timeline.to_beats(TimeUs(sample_time_us));
             let beat_pos = ((beats.0 as f64) / (MICROBEATS_PER_BEAT as f64)).max(0.0);
             let beat_idx = beat_pos.floor() as u32;
-            let time_in_beat_sec =
-                (beat_pos.fract() * (timeline.tempo.micros_per_beat as f64)) / 1_000_000.0;
+            let time_in_beat_sec = (beat_pos.fract() * (micros_per_beat as f64)) / 1_000_000.0;
             let (l, r) =
                 synthesize_club_frame_s24(beat_pos, time_in_beat_sec, beat_idx, total_beats);
             pcm_s24.push(l);
@@ -1226,5 +1277,20 @@ mod tests {
         assert_eq!(output, b"{}\n");
         let mut read_only = std::fs::File::open("/dev/null").unwrap();
         assert!(send_viewer_line(&mut read_only, "{}").is_err());
+    }
+
+    // Memory: mem_1Chc6NFZiiBVWEyFavb9Eg
+    #[test]
+    fn server_and_wav_feed_default_to_free_time_when_bpm_is_omitted() {
+        let server_cli = Cli::try_parse_from(["floor-burst", "server"]).unwrap();
+        match server_cli.command {
+            Some(Command::Server { bpm, .. }) => assert_eq!(bpm, None),
+            _ => panic!("expected Server command"),
+        }
+        let feed_cli = Cli::try_parse_from(["floor-burst", "feed", "--wav", "live.wav"]).unwrap();
+        match feed_cli.command {
+            Some(Command::Feed(args)) => assert_eq!(args.bpm, None),
+            _ => panic!("expected Feed command"),
+        }
     }
 }
