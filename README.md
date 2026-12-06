@@ -29,7 +29,21 @@ KDL で場所を組み、演者が送り、観客は演奏途中から同じ Tim
 [Viewer の移動]                  Presence Lane (QUIC Datagram)     ──▶ 他の Viewer の補間アバター
 ```
 
-## 動かす・確かめる
+### Mac App Store / visionOS Universal App (`FloorBurst.app`)
+
+Xcode + XcodeGen 環境では、単一の Bundle ID `tech.anycreative.floorburst` で **macOS App Sandbox 対応アプリ** と **Apple Vision Pro (`ImmersiveSpace` 対応) アプリ** を一括ビルド・検証できます（外部サーバ不要の **Built-in Club Demo** と `floorburst://dive?host=...` ディープリンク同梱）。
+
+```bash
+# macOS .app + XCTest + visionOS Simulator .app の一括ビルド＆バンドル検証
+./scripts/build-apple-app.sh
+
+# ~/Applications/FloorBurst.app へ再配置する場合
+./scripts/build-apple-app.sh --reinstall
+```
+
+App Store / TestFlight 配布アーキテクチャと C-FFI ブリッジの詳細は [spec 06](docs/spec/06-app-store-testflight-viewer.md) と [design 06](docs/design/06-multiplatform-sandbox-app-and-ffi.md) を参照してください。
+
+### CLI で動かす・確かめる
 
 macOS と Rust、`--window` には Xcode Command Line Tools が必要です。まず `cargo build` を実行し、別々のターミナルで起動します。
 

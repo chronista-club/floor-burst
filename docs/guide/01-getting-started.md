@@ -132,9 +132,32 @@ HUD の `[Stage | Press C]` / `[Follow | Press C]` が現在のモードです�
 - キャッシュ・放送キューは有限です。受信が長時間追いつかない Viewer はストリームが終了します。負荷を解消して再入場してください。
 - `--window` は Swift Viewer のビルド・起動が必要です。音と映像の実際の見え方・聴こえ方は実機で確認します。
 
+## 5. Mac App Store / Apple Vision Pro ネイティブアプリ (`FloorBurst.app`)
+
+App Sandbox 準拠の macOS / visionOS Universal App（Bundle ID: `tech.anycreative.floorburst`、Team ID: `3EQKG4B352`）は `apps/apple/` に配置されており、ルートスクリプト 1 本でアプリアイコン生成・Xcode プロジェクト生成・Rust `staticlib` C-FFI ビルド・バンドル検証・XCTest まで通せます（詳細は `docs/spec/06-app-store-testflight-viewer.md`、`docs/design/06-multiplatform-sandbox-app-and-ffi.md`）。
+
+```bash
+# 1. macOS Release .app + XCTest + visionOS Simulator .app のビルドと署名・バンドル検証
+./scripts/build-apple-app.sh
+
+# 2. dist/FloorBurst.app の単体バンドル検証のみ実行
+./scripts/build-apple-app.sh --verify
+
+# 3. ~/Applications/FloorBurst.app へのクリーン再配置
+./scripts/build-apple-app.sh --reinstall
+
+# 4. TestFlight / App Store Connect 提出用 .xcarchive 生成（Apple 配布証明書設定後）
+./scripts/build-apple-app.sh --archive-macos
+./scripts/build-apple-app.sh --archive-visionos
+```
+
+- **Try Built-in Club Demo**: 初回起動時の Lobby シートからワンクリックで起動でき、外部の `field` サーバ無しでも 24-bit/48kHz 同期オーディオ・3D Club ホットスワップ・3 体の正四面体 Diver・カメラ／移動操作（macOS は WASD / 矢印 / `C`、visionOS は D-Pad ＋ `Spatial Club` の `RealityView` 立体空間）を確認できます。
+- **URL スキーム (`floorburst://`)**: `open "floorburst://demo"` で内蔵デモ、`open "floorburst://dive?host=127.0.0.1:7880&name=mako"` で指定 `field` サーバへ直接ダイブできます。
+
 ## Status log
 
 - 2026-12-01: server / feed / view、複数 Viewer、WAV と実時間ペーシングの手順を追加。
 
 - 2026-12-01: 名前付き複数 Diver、WASD/矢印、C 切替、Presence の同期範囲を追記。
 - 2026-12-02: `server` / `feed --wav` の Free-Time `TimeUs` 既定動作と `.energy` / `.pulse` / `.cue` 共鳴を追記。
+- 2026-12-06: macOS / visionOS Universal App (`FloorBurst.app`, `tech.anycreative.floorburst`) のビルド・検証・Built-in Club Demo・`floorburst://` スキーム手順を追記。

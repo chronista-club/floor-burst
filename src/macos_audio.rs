@@ -5,12 +5,17 @@
 //! `AudioRenderer` をリアルタイムスレッドからロックフリーで駆動する。
 //! Memory: `mem_1ChYqoEqzifLSKCqyQU1UG`
 
+#[cfg(target_os = "macos")]
 use std::ffi::c_void;
+#[cfg(target_os = "macos")]
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(target_os = "macos")]
 use anyhow::{Result, bail};
 
+#[cfg(target_os = "macos")]
 use crate::audio::{DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE};
 use crate::queue::RetainingQueue;
 use crate::renderer::AudioRenderer;
@@ -23,7 +28,7 @@ pub struct MachTimebase {
     pub denom: u32,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 unsafe extern "C" {
     fn mach_absolute_time() -> u64;
 }
@@ -36,7 +41,7 @@ impl MachTimebase {
     }
 
     /// Query the current macOS / visionOS hardware `MachTimebase`.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub fn system() -> Self {
         #[repr(C)]
         struct MachTimebaseInfoData {
@@ -56,19 +61,19 @@ impl MachTimebase {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     pub fn system() -> Self {
         Self { numer: 1, denom: 1 }
     }
 
     /// Return current host time in microseconds from `mach_absolute_time()`.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub fn now_micros(&self) -> i64 {
         let ticks = unsafe { mach_absolute_time() };
         self.ticks_to_micros(ticks)
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     pub fn now_micros(&self) -> i64 {
         0
     }
@@ -236,6 +241,7 @@ mod coreaudio_ffi {
     }
 }
 
+#[cfg(target_os = "macos")]
 struct RenderCallbackContext {
     queue: RetainingQueue,
     renderer: AudioRenderer,
@@ -247,6 +253,7 @@ struct RenderCallbackContext {
 
 /// Mac 実機の CoreAudio DefaultOutput AudioUnit を起動し、
 /// ハードウェア出力時刻（`AudioTimeStamp.mHostTime + outputLatency`）で `AudioRenderer` を駆動する。
+#[cfg(target_os = "macos")]
 pub struct MacCoreAudioOutput {
     unit: *mut c_void,
     ctx_ptr: *mut RenderCallbackContext,
@@ -255,6 +262,7 @@ pub struct MacCoreAudioOutput {
     rendered_frames_total: Arc<AtomicUsize>,
 }
 
+#[cfg(target_os = "macos")]
 unsafe impl Send for MacCoreAudioOutput {}
 
 #[cfg(target_os = "macos")]
@@ -303,8 +311,8 @@ unsafe extern "C" fn coreaudio_render_proc(
     0
 }
 
+#[cfg(target_os = "macos")]
 impl MacCoreAudioOutput {
-    #[cfg(target_os = "macos")]
     pub fn start(queue: RetainingQueue, renderer: AudioRenderer) -> Result<Self> {
         use coreaudio_ffi::*;
 
@@ -460,6 +468,7 @@ impl MacCoreAudioOutput {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for MacCoreAudioOutput {
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]

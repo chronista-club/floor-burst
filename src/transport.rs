@@ -30,6 +30,7 @@ use unison::sync::{FEED_PATIENCE, FeedAcceptor};
 
 use crate::audio::{AudioChunk, DEFAULT_SAMPLE_RATE};
 use crate::club::{CLUB_BLUEPRINT_SLOT, ClubBlueprint, EvaluatedSceneFrame, evaluate_scene};
+#[cfg(target_os = "macos")]
 use crate::macos_audio::MacCoreAudioOutput;
 use crate::presence::{
     DiverSnapshot, JoinRequest, PresenceBroadcast, PresenceMoveDatagram, PresenceRegistry,
@@ -813,6 +814,10 @@ impl BurstViewer {
         TimeUs(self.playhead_time_us.load(Ordering::Acquire))
     }
 
+    pub fn set_fallback_playhead(&self, time_us: TimeUs) {
+        self.playhead_time_us.store(time_us.0, Ordering::Release);
+    }
+
     pub fn current_state(&self) -> BTreeMap<String, TimedSlotValue> {
         self.state_buffer
             .lock()
@@ -841,18 +846,26 @@ impl BurstViewer {
         )
     }
 
-    /// Mac 実機の CoreAudio DefaultOutput AudioUnit を起動し、
-    /// `RetainingQueue` の Reader 所有権を CoreAudio リアルタイムスレッドに移して実時間出力を開始する。
-    pub fn start_coreaudio_output(&mut self) -> Result<MacCoreAudioOutput> {
-        let Some(queue) = self.audio_queue.take() else {
-            bail!("CoreAudio output has already been started for this BurstViewer");
-        };
-        let hw_renderer = AudioRenderer::new(
+    /// `AVAudioSourceNode` 等の外部リアルタイムオーディオスレッドへ
+    /// `RetainingQueue` と `AudioRenderer` の単一 Reader 所有権を移譲する（ロックフリー駆動用）。
+    pub fn take_realtime_audio_reader(&mut self) -> Option<(RetainingQueue, AudioRenderer)> {
+        let queue = self.audio_queue.take()?;
+        let renderer = AudioRenderer::new(
             GhostXForm::default(),
             self.latency_offset_us,
             DEFAULT_SAMPLE_RATE,
             self.playhead_time_us.clone(),
         );
+        Some((queue, renderer))
+    }
+
+    /// Mac 実機の CoreAudio DefaultOutput AudioUnit を起動し、
+    /// `RetainingQueue` の Reader 所有権を CoreAudio リアルタイムスレッドに移して実時間出力を開始する。
+    #[cfg(target_os = "macos")]
+    pub fn start_coreaudio_output(&mut self) -> Result<MacCoreAudioOutput> {
+        let Some((queue, hw_renderer)) = self.take_realtime_audio_reader() else {
+            bail!("CoreAudio output has already been started for this BurstViewer");
+        };
         MacCoreAudioOutput::start(queue, hw_renderer)
     }
 

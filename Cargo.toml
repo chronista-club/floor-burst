@@ -9,6 +9,7 @@ description = "Chronista Club 母艦 — 共通 Timeline による 24-bit/48kHz 
 [lib]
 name = "floor_burst"
 path = "src/lib.rs"
+crate-type = ["rlib", "staticlib"]
 
 [[bin]]
 name = "floor-burst"
