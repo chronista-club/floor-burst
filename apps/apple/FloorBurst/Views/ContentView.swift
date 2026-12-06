@@ -291,6 +291,21 @@ struct ContentView: View {
                 }
                 Spacer()
                 HStack(spacing: 10) {
+                    #if os(visionOS)
+                    if immersiveActive {
+                        Button {
+                            Task {
+                                await dismissImmersiveSpace()
+                                immersiveActive = false
+                            }
+                        } label: {
+                            Label(l10n.t(.spatialClubExit), systemImage: "visionpro")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    #endif
+
                     languageMenu
                         .padding(.horizontal, 6)
                         .padding(.vertical, 4)

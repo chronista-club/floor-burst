@@ -115,6 +115,8 @@ final class FloorBurstAppTests: XCTestCase {
 
         engine.stopSession()
         XCTAssertEqual(engine.mode, .idle)
+        XCTAssertFalse(engine.controls.followSelf, "Stopping session must reset camera override for clean Lobby preview")
+        XCTAssertNil(engine.controls.position, "Stopping session must reset local floor position override")
         XCTAssertNotNil(engine.renderedFrame, "Returning to Lobby keeps idle 3D preview visible")
     }
 }

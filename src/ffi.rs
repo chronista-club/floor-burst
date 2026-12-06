@@ -465,7 +465,7 @@ pub unsafe extern "C" fn fb_session_start_demo(
                     let beat_idx = beat_pos.floor() as u32;
                     let time_in_beat_sec =
                         (beat_pos.fract() * (micros_per_beat as f64)) / 1_000_000.0;
-                    let arena_section = match preset_bg.load(Ordering::Relaxed) {
+                    let arena_section = match preset_bg.load(Ordering::Acquire) {
                         1 => false,
                         2 => true,
                         _ => (beat_idx / 8) % 2 == 1,

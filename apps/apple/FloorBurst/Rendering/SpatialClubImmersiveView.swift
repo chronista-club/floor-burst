@@ -30,7 +30,7 @@ struct SpatialClubImmersiveView: View {
             ensureTetraMesh()
             content.add(spatial.root)
         } update: { _ in
-            guard let frame = engine.latestFrame else { return }
+            guard let frame = engine.renderedFrame else { return }
             ensureTetraMesh()
             updateSpatialScene(frame: frame)
         }

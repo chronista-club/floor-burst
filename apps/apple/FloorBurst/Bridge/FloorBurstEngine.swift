@@ -139,6 +139,7 @@ public final class FloorBurstEngine: ObservableObject {
     public let avatarMesh: AvatarMesh?
 
     private let defaults: UserDefaults
+    private var localizationCancellable: AnyCancellable?
     private var sessionPtr: OpaquePointer?
     private var sessionGeneration: UInt64 = 0
     private var audioEngine: AVAudioEngine?
@@ -164,6 +165,9 @@ public final class FloorBurstEngine: ObservableObject {
             self.avatarMesh = json.data(using: .utf8).flatMap { try? JSONDecoder().decode(AvatarMesh.self, from: $0) }
         } else {
             self.avatarMesh = nil
+        }
+        self.localizationCancellable = self.localization.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
         }
         refreshIdlePreview()
     }
@@ -373,6 +377,7 @@ public final class FloorBurstEngine: ObservableObject {
             fb_session_free(ptr)
         }
         latestFrame = nil
+        controls = DiverControls()
         mode = .idle
     }
 

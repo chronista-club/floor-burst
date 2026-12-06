@@ -11,6 +11,21 @@ final class MacAppLifecycleDelegate: NSObject, NSApplicationDelegate {
         true
     }
 }
+
+struct LanguageMenuCommands: Commands {
+    @ObservedObject var l10n: LocalizationStore
+
+    var body: some Commands {
+        CommandMenu(l10n.t(.languageMenuLabel)) {
+            Picker(l10n.t(.languageMenuLabel), selection: $l10n.language) {
+                ForEach(AppLanguage.allCases) { lang in
+                    Text(lang.displayName).tag(lang)
+                }
+            }
+            .pickerStyle(.inline)
+        }
+    }
+}
 #endif
 
 @main
@@ -31,15 +46,7 @@ struct FloorBurstApp: App {
         #if os(macOS)
         .defaultSize(width: 1180, height: 760)
         .commands {
-            CommandMenu("Language") {
-                ForEach(AppLanguage.allCases) { lang in
-                    Button {
-                        engine.localization.language = lang
-                    } label: {
-                        Text(engine.localization.language == lang ? "✓ \(lang.displayName)" : lang.displayName)
-                    }
-                }
-            }
+            LanguageMenuCommands(l10n: engine.localization)
         }
         #else
         .defaultSize(width: 1280, height: 820)
