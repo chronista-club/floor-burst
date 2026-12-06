@@ -1,0 +1,979 @@
+//! macOS / visionOS マルチプラットフォーム `.app` バンドル向け C-FFI ブリッジ。
+//!
+//! - `FbAudioReader`: `AVAudioSourceNode` レンダーブロック専用の単一 Reader（ロックフリー・ゼロ確保）。
+//! - `FbSession`: QUIC Live Dive (`BurstViewer`) または App Sandbox 内オフライン完結 `Built-in Club Demo` を駆動。
+//!
+//! Memory: `mem_1ChjK5XawJnDTwUYUY7sL2`, `mem_1Chjegd5HWXea5vRG2XbaW`
+
+use std::f64::consts::PI;
+use std::ffi::{CStr, CString, c_char};
+use std::net::ToSocketAddrs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use serde_json::json;
+
+use crate::audio::{AudioChunk, DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE, S24_MAX, s24_to_f32};
+use crate::club::{CLUB_BLUEPRINT_SLOT, ClubBlueprint, EvaluatedSceneFrame, evaluate_scene};
+use crate::macos_audio::MachTimebase;
+use crate::presence::{EvaluatedDiver, valid_pose};
+use crate::queue::RetainingQueue;
+use crate::renderer::AudioRenderer;
+use crate::signals::{CUE_SLOT, ENERGY_SLOT, EnergySignal};
+use crate::state::{TimedSlotUpdate, TimedSlotValue, TimedStateBuffer};
+use crate::timeline::{Beats, GhostXForm, MICROBEATS_PER_BEAT, TimeUs, Timeline};
+use crate::transport::{BurstViewer, DEFAULT_AUDIO_QUEUE_CAPACITY};
+
+const MAX_RENDER_FRAMES: usize = 8192;
+const BUILTIN_UNDERGROUND_KDL: &str = include_str!("../clubs/underground-floor.kdl");
+const BUILTIN_ARENA_KDL: &str = include_str!("../clubs/live-arena.kdl");
+
+pub struct FbAudioReader {
+    queue: RetainingQueue,
+    renderer: AudioRenderer,
+    timebase: MachTimebase,
+    scratch_interleaved: Vec<f32>,
+}
+
+impl FbAudioReader {
+    fn new(queue: RetainingQueue, renderer: AudioRenderer) -> Self {
+        Self {
+            queue,
+            renderer,
+            timebase: MachTimebase::system(),
+            scratch_interleaved: vec![0.0_f32; MAX_RENDER_FRAMES * 2],
+        }
+    }
+}
+
+type SelfPoseOverride = Option<([f64; 3], f64)>;
+
+struct DemoSession {
+    timeline: Timeline,
+    fallback_club: ClubBlueprint,
+    playhead_time_us: Arc<AtomicI64>,
+    latency_offset_us: i64,
+    state_buffer: Arc<Mutex<TimedStateBuffer>>,
+    self_pose: Arc<Mutex<SelfPoseOverride>>,
+    follow_self: bool,
+    stop: Arc<AtomicBool>,
+    producer: Option<JoinHandle<()>>,
+}
+
+impl Drop for DemoSession {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.producer.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct LiveSession {
+    rt: tokio::runtime::Runtime,
+    viewer: BurstViewer,
+    fallback_club: ClubBlueprint,
+    latency_offset_us: i64,
+}
+
+enum SessionKind {
+    Demo(Box<DemoSession>),
+    Live(Box<LiveSession>),
+}
+
+pub struct FbSession {
+    kind: SessionKind,
+    audio_reader: Option<FbAudioReader>,
+    resources_dir: Option<PathBuf>,
+}
+
+fn to_cstring_ptr(s: String) -> *mut c_char {
+    CString::new(s.replace('\0', ""))
+        .ok()
+        .map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+fn write_error(error_out: *mut *mut c_char, msg: impl Into<String>) {
+    if !error_out.is_null() {
+        unsafe {
+            *error_out = to_cstring_ptr(msg.into());
+        }
+    }
+}
+
+fn cstr_opt(ptr: *const c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    let s = unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned();
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn path_opt(ptr: *const c_char) -> Option<PathBuf> {
+    cstr_opt(ptr).map(PathBuf::from)
+}
+
+fn resolve_single_resource(raw: &str, resources_dir: Option<&Path>) -> String {
+    let p = Path::new(raw);
+    if p.is_absolute() && p.exists() {
+        return raw.to_string();
+    }
+    if let Some(base) = resources_dir {
+        let direct = base.join(p);
+        if direct.exists() {
+            return direct.to_string_lossy().into_owned();
+        }
+        if let Some(name) = p.file_name() {
+            for candidate in [
+                base.join(name),
+                base.join("Assets").join(name),
+                base.join("Shaders").join(name),
+                base.join("assets").join(name),
+                base.join("shaders").join(name),
+            ] {
+                if candidate.exists() {
+                    return candidate.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    raw.to_string()
+}
+
+pub fn resolve_club_bundle_paths(club: &mut ClubBlueprint, resources_dir: Option<&Path>) {
+    for ent in &mut club.entities {
+        if let Some(asset) = &ent.model.asset {
+            ent.model.asset = Some(resolve_single_resource(asset, resources_dir));
+        }
+        if let Some(metal) = &ent.shader.metal_path {
+            ent.shader.metal_path = Some(resolve_single_resource(metal, resources_dir));
+        }
+    }
+}
+
+fn resolve_frame_bundle_paths(frame: &mut EvaluatedSceneFrame, resources_dir: Option<&Path>) {
+    for ent in &mut frame.entities {
+        if let Some(asset) = &ent.asset {
+            ent.asset = Some(resolve_single_resource(asset, resources_dir));
+        }
+        if let Some(metal) = &ent.metal_path {
+            ent.metal_path = Some(resolve_single_resource(metal, resources_dir));
+        }
+    }
+}
+
+fn load_fallback_club(
+    custom_club_path: Option<&Path>,
+    resources_dir: Option<&Path>,
+) -> Result<ClubBlueprint, String> {
+    if let Some(custom) = custom_club_path {
+        let kdl = std::fs::read_to_string(custom)
+            .map_err(|e| format!("failed to read club {}: {e}", custom.display()))?;
+        let mut bp =
+            ClubBlueprint::parse_kdl(&kdl).map_err(|e| format!("invalid club KDL: {e}"))?;
+        let parent = custom.parent().or(resources_dir);
+        resolve_club_bundle_paths(&mut bp, parent);
+        return Ok(bp);
+    }
+    if let Some(base) = resources_dir {
+        for rel in [
+            "clubs/underground-floor.kdl",
+            "Clubs/underground-floor.kdl",
+            "underground-floor.kdl",
+        ] {
+            let p = base.join(rel);
+            if let Ok(kdl) = std::fs::read_to_string(&p)
+                && let Ok(mut bp) = ClubBlueprint::parse_kdl(&kdl)
+            {
+                resolve_club_bundle_paths(&mut bp, Some(base));
+                return Ok(bp);
+            }
+        }
+    }
+    let mut bp = ClubBlueprint::parse_kdl(BUILTIN_UNDERGROUND_KDL)
+        .map_err(|e| format!("built-in club parse error: {e}"))?;
+    resolve_club_bundle_paths(&mut bp, resources_dir);
+    Ok(bp)
+}
+
+fn synthesize_demo_frame_s24(beat_pos: f64, time_in_beat_sec: f64, beat_index: u32) -> (i32, i32) {
+    let kick_env = (-time_in_beat_sec * 13.5).exp();
+    let kick_freq = 46.0 + 99.0 * (-time_in_beat_sec * 38.0).exp();
+    let kick = (2.0 * PI * kick_freq * time_in_beat_sec).sin() * kick_env * 0.52;
+
+    let fract = beat_pos.fract();
+    let hat = if fract >= 0.5 {
+        let hat_t = (fract - 0.5) * 0.46875;
+        let hat_env = (-hat_t * 45.0).exp();
+        let m1 = (2.0 * PI * 3410.0 * time_in_beat_sec).sin();
+        let m2 = (2.0 * PI * 5870.0 * time_in_beat_sec + m1 * 2.3).sin();
+        let m3 = (2.0 * PI * 8190.0 * time_in_beat_sec + m2 * 1.9).sin();
+        m3 * hat_env * 0.14
+    } else {
+        0.0
+    };
+
+    let step_16th = ((fract * 4.0).floor() as usize) % 4;
+    let step_fract = (fract * 4.0).fract();
+    let arp_env = (1.0 - step_fract * 0.75).max(0.1);
+    let arena_section = (beat_index / 8) % 2 == 1;
+    let arp_notes = if !arena_section {
+        [110.0, 130.81, 164.81, 220.0]
+    } else {
+        [146.83, 185.00, 220.0, 293.66]
+    };
+    let arp_freq = arp_notes[step_16th];
+    let arp = ((2.0 * PI * arp_freq * time_in_beat_sec).sin() * 1.6).tanh() * arp_env * 0.18;
+
+    let chord_freqs: [f64; 3] = match (arena_section, beat_index % 4) {
+        (false, 0 | 1) => [220.0, 261.63, 329.63],
+        (false, _) => [174.61, 220.0, 261.63],
+        (true, 0 | 1) => [293.66, 369.99, 440.0],
+        (true, _) => [329.63, 415.30, 493.88],
+    };
+    let stab_env = (1.0 - (fract * 0.80)).max(0.20);
+    let mut left_chord = 0.0;
+    let mut right_chord = 0.0;
+    for (i, &freq) in chord_freqs.iter().enumerate() {
+        let detune = 1.0 + (i as f64 - 1.0) * 0.002;
+        left_chord += (2.0 * PI * freq * time_in_beat_sec).sin();
+        right_chord += (2.0 * PI * (freq * detune) * time_in_beat_sec).sin();
+    }
+    left_chord = (left_chord / 3.0) * stab_env * 0.25;
+    right_chord = (right_chord / 3.0) * stab_env * 0.25;
+
+    let left = ((kick + arp + hat * 0.8 + left_chord).clamp(-0.95, 0.95) * (S24_MAX as f64)) as i32;
+    let right =
+        ((kick + arp + hat * 1.2 + right_chord).clamp(-0.95, 0.95) * (S24_MAX as f64)) as i32;
+    (left, right)
+}
+
+fn evaluate_demo_divers(beat: f64, self_override: Option<([f64; 3], f64)>) -> Vec<EvaluatedDiver> {
+    let t = beat * PI / 8.0;
+    let stage_focus = [0.25 * t.sin(), -2.2];
+    [
+        (-1.5 * t.cos(), 3.0 - 0.55 * t.sin(), "#36d6ff"),
+        (-0.9 * t.sin(), 3.5 + 0.75 * (1.0 - t.cos()), "#ff73c6"),
+        (1.5 * t.cos(), 3.0 + 0.55 * t.sin(), "#a4ff83"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (x, z, color))| {
+        if i == 0
+            && let Some((pos, yaw_deg)) = self_override
+        {
+            return EvaluatedDiver {
+                diver_id: 1,
+                display_name: "you (demo)".into(),
+                identity_kind: "guest".into(),
+                pos,
+                yaw_deg,
+                color: color.into(),
+                is_self: true,
+            };
+        }
+        let dx = stage_focus[0] - x;
+        let dz = stage_focus[1] - z;
+        let yaw_deg = (-dx).atan2(-dz).to_degrees();
+        EvaluatedDiver {
+            diver_id: i as u64 + 1,
+            display_name: if i == 0 {
+                "you (demo)".into()
+            } else {
+                format!("diver-{:02}", i + 1)
+            },
+            identity_kind: "guest".into(),
+            pos: [x, 0.0, z],
+            yaw_deg,
+            color: color.into(),
+            is_self: i == 0,
+        }
+    })
+    .collect()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fb_avatar_mesh_json() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let mesh = crate::avatar::rounded_tetrahedron();
+        serde_json::to_string(&mesh)
+            .ok()
+            .map_or(std::ptr::null_mut(), to_cstring_ptr)
+    })
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// # Safety
+/// `ptr` must be null or a pointer previously returned by an `fb_*` string-returning function.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_string_free(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        let _ = unsafe { CString::from_raw(ptr) };
+    }
+}
+
+/// # Safety
+/// `resources_dir_utf8` may be null or a valid NUL-terminated UTF-8 path.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_session_start_demo(
+    resources_dir_utf8: *const c_char,
+    follow_self: bool,
+) -> *mut FbSession {
+    std::panic::catch_unwind(|| {
+        let resources_dir = path_opt(resources_dir_utf8);
+        let Ok(fallback_club) = load_fallback_club(None, resources_dir.as_deref()) else {
+            return std::ptr::null_mut();
+        };
+
+        let tb = MachTimebase::system();
+        let now_us = tb.now_micros();
+        let origin_us = if now_us > 0 { now_us + 50_000 } else { 100_000 };
+        let timeline = Timeline::with_bpm(128.0, TimeUs(origin_us));
+        let micros_per_beat = timeline.tempo.expect("demo BPM").micros_per_beat;
+        let latency_offset_us = 35_000_i64;
+        let playhead_time_us = Arc::new(AtomicI64::new(origin_us));
+        let state_buffer = Arc::new(Mutex::new(TimedStateBuffer::new()));
+
+        let queue = RetainingQueue::new(DEFAULT_AUDIO_QUEUE_CAPACITY);
+        let writer = queue.writer();
+        let renderer = AudioRenderer::new(
+            GhostXForm::default(),
+            latency_offset_us,
+            DEFAULT_SAMPLE_RATE,
+            playhead_time_us.clone(),
+        );
+        let audio_reader = FbAudioReader::new(queue, renderer);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let state_bg = state_buffer.clone();
+        let playhead_bg = playhead_time_us.clone();
+
+        let producer = std::thread::spawn(move || {
+            let tb = MachTimebase::system();
+            let mut seq = 0_u64;
+            let mut next_beat = 0_i64;
+            let mut rev = 1_u64;
+            let beat_cues = [
+                ("#00b4d8", "#00f5d4", "#0d1b2a", "wide", 1.8, 0.0),
+                ("#3a86ff", "#72efdd", "#13293d", "orbit", 2.4, 25.0),
+                ("#ffd166", "#ff4d8d", "#2b1954", "drop-closeup", 4.2, 60.0),
+                ("#ffffff", "#00f5d4", "#1b263b", "orbit", 3.0, 90.0),
+            ];
+
+            while !stop_bg.load(Ordering::Acquire) {
+                let chunk_begin_us = origin_us.saturating_add((seq as i64).saturating_mul(10_000));
+                let reference_now = {
+                    let hw = tb.now_micros();
+                    if hw > 0 {
+                        hw
+                    } else {
+                        playhead_bg.load(Ordering::Acquire)
+                    }
+                };
+                if chunk_begin_us - reference_now > 300_000 {
+                    std::thread::sleep(Duration::from_millis(8));
+                    continue;
+                }
+
+                // Schedule beat-aligned club swaps & cues ahead of audio horizon
+                while timeline
+                    .from_beats(Beats(next_beat * MICROBEATS_PER_BEAT))
+                    .0
+                    <= chunk_begin_us + 20_000
+                {
+                    let beat_time = timeline.from_beats(Beats(next_beat * MICROBEATS_PER_BEAT));
+                    let (stage_col, laser_col, floor_col, cam_rig, inten, rot_y) =
+                        beat_cues[(next_beat as usize) % beat_cues.len()];
+                    if let Ok(mut guard) = state_bg.lock() {
+                        if next_beat % 8 == 0 {
+                            let arena = (next_beat / 8) % 2 == 1;
+                            let kdl = if arena {
+                                BUILTIN_ARENA_KDL
+                            } else {
+                                BUILTIN_UNDERGROUND_KDL
+                            };
+                            guard.schedule_update(TimedSlotUpdate {
+                                slot: CLUB_BLUEPRINT_SLOT.to_string(),
+                                entry: TimedSlotValue {
+                                    rev,
+                                    at_time_us: beat_time,
+                                    at_beats: Beats(next_beat * MICROBEATS_PER_BEAT),
+                                    value: json!(kdl),
+                                },
+                            });
+                            rev += 1;
+                            guard.schedule_update(TimedSlotUpdate {
+                                slot: CUE_SLOT.to_string(),
+                                entry: TimedSlotValue {
+                                    rev,
+                                    at_time_us: beat_time,
+                                    at_beats: Beats(next_beat * MICROBEATS_PER_BEAT),
+                                    value: if arena {
+                                        json!({ "kind": "drop", "label": "Arena Drop" })
+                                    } else {
+                                        json!({ "kind": "downbeat", "label": "Underground" })
+                                    },
+                                },
+                            });
+                            rev += 1;
+                        }
+                        for (slot, val) in [
+                            (
+                                "stage",
+                                json!({
+                                    "beat": next_beat + 1,
+                                    "color": stage_col,
+                                    "intensity": inten,
+                                    "rot_y": rot_y + (next_beat as f64) * 15.0,
+                                    "pulse": 1.0,
+                                }),
+                            ),
+                            (
+                                "laser",
+                                json!({
+                                    "color": laser_col,
+                                    "intensity": inten * 1.1,
+                                    "pulse": 0.8,
+                                }),
+                            ),
+                            (
+                                "floor",
+                                json!({
+                                    "color": floor_col,
+                                    "intensity": inten * 0.7,
+                                }),
+                            ),
+                            ("camera", json!({ "rig": cam_rig })),
+                        ] {
+                            guard.schedule_update(TimedSlotUpdate {
+                                slot: slot.to_string(),
+                                entry: TimedSlotValue {
+                                    rev,
+                                    at_time_us: beat_time,
+                                    at_beats: Beats(next_beat * MICROBEATS_PER_BEAT),
+                                    value: val,
+                                },
+                            });
+                            rev += 1;
+                        }
+                    }
+                    next_beat += 1;
+                }
+
+                let mut pcm_s24 = Vec::with_capacity(480 * 2);
+                let mut sq_sum = 0.0_f64;
+                let mut peak = 0.0_f64;
+                for f in 0..480_i64 {
+                    let sample_time_us =
+                        chunk_begin_us + (f * 1_000_000) / (DEFAULT_SAMPLE_RATE as i64);
+                    let beats = timeline.to_beats(TimeUs(sample_time_us));
+                    let beat_pos = ((beats.0 as f64) / (MICROBEATS_PER_BEAT as f64)).max(0.0);
+                    let beat_idx = beat_pos.floor() as u32;
+                    let time_in_beat_sec =
+                        (beat_pos.fract() * (micros_per_beat as f64)) / 1_000_000.0;
+                    let (l, r) = synthesize_demo_frame_s24(beat_pos, time_in_beat_sec, beat_idx);
+                    for s in [l, r] {
+                        let v = f64::from(s24_to_f32(s).abs());
+                        sq_sum += v * v;
+                        peak = peak.max(v);
+                    }
+                    pcm_s24.push(l);
+                    pcm_s24.push(r);
+                }
+
+                if seq.is_multiple_of(10)
+                    && let Ok(mut guard) = state_bg.lock()
+                {
+                    let rms = (sq_sum / 960.0).sqrt();
+                    let sig = EnergySignal {
+                        rms,
+                        peak,
+                        selected_track: 1,
+                        active_tracks: Vec::new(),
+                    };
+                    if let Ok(val) = serde_json::to_value(sig) {
+                        guard.schedule_update(TimedSlotUpdate {
+                            slot: ENERGY_SLOT.to_string(),
+                            entry: TimedSlotValue {
+                                rev,
+                                at_time_us: TimeUs(chunk_begin_us),
+                                at_beats: timeline.to_beats(TimeUs(chunk_begin_us)),
+                                value: val,
+                            },
+                        });
+                        rev += 1;
+                    }
+                }
+
+                let chunk = AudioChunk::from_s24_frames(
+                    seq,
+                    TimeUs(chunk_begin_us),
+                    timeline.to_beats(TimeUs(chunk_begin_us)),
+                    DEFAULT_SAMPLE_RATE,
+                    DEFAULT_CHANNELS,
+                    &pcm_s24,
+                );
+                let mut pending = Some(chunk);
+                while let Some(c) = pending.take() {
+                    if stop_bg.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if !writer.push_chunk(c.clone()) {
+                        pending = Some(c);
+                        std::thread::sleep(Duration::from_millis(6));
+                    }
+                }
+                seq += 1;
+            }
+        });
+
+        let demo = DemoSession {
+            timeline,
+            fallback_club,
+            playhead_time_us,
+            latency_offset_us,
+            state_buffer,
+            self_pose: Arc::new(Mutex::new(None)),
+            follow_self,
+            stop,
+            producer: Some(producer),
+        };
+        Box::into_raw(Box::new(FbSession {
+            kind: SessionKind::Demo(Box::new(demo)),
+            audio_reader: Some(audio_reader),
+            resources_dir,
+        }))
+    })
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// # Safety
+/// Pointer arguments must be null or valid NUL-terminated UTF-8 strings; `error_out` may be null or valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_session_connect_live(
+    server_addr_utf8: *const c_char,
+    display_name_utf8: *const c_char,
+    resources_dir_utf8: *const c_char,
+    custom_club_path_utf8: *const c_char,
+    latency_ms: u64,
+    error_out: *mut *mut c_char,
+) -> *mut FbSession {
+    std::panic::catch_unwind(|| {
+        let Some(raw_addr) = cstr_opt(server_addr_utf8) else {
+            write_error(error_out, "Server address is empty");
+            return std::ptr::null_mut();
+        };
+        let sock_addr = match raw_addr.to_socket_addrs().ok().and_then(|mut it| it.next()) {
+            Some(a) => a,
+            None => {
+                write_error(error_out, format!("Invalid server address: {raw_addr}"));
+                return std::ptr::null_mut();
+            }
+        };
+
+        let display_name = cstr_opt(display_name_utf8);
+        let resources_dir = path_opt(resources_dir_utf8);
+        let custom_club_path = path_opt(custom_club_path_utf8);
+        let fallback_club =
+            match load_fallback_club(custom_club_path.as_deref(), resources_dir.as_deref()) {
+                Ok(c) => c,
+                Err(e) => {
+                    write_error(error_out, e);
+                    return std::ptr::null_mut();
+                }
+            };
+
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(e) => {
+                write_error(error_out, format!("Failed to start runtime: {e}"));
+                return std::ptr::null_mut();
+            }
+        };
+
+        let latency_offset_us = (latency_ms.min(1_000) as i64) * 1_000;
+        let join_res = rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                BurstViewer::join_as(sock_addr, latency_offset_us, display_name),
+            )
+            .await
+        });
+
+        let mut viewer = match join_res {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                write_error(error_out, format!("Could not join {sock_addr}: {e}"));
+                return std::ptr::null_mut();
+            }
+            Err(_) => {
+                write_error(error_out, format!("Connection to {sock_addr} timed out"));
+                return std::ptr::null_mut();
+            }
+        };
+
+        let audio_reader = viewer
+            .take_realtime_audio_reader()
+            .map(|(q, r)| FbAudioReader::new(q, r));
+
+        Box::into_raw(Box::new(FbSession {
+            kind: SessionKind::Live(Box::new(LiveSession {
+                rt,
+                viewer,
+                fallback_club,
+                latency_offset_us,
+            })),
+            audio_reader,
+            resources_dir,
+        }))
+    })
+    .unwrap_or_else(|_| {
+        write_error(error_out, "Unexpected internal error during connect");
+        std::ptr::null_mut()
+    })
+}
+
+/// # Safety
+/// `session` must be null or a valid pointer returned by `fb_session_start_demo` / `fb_session_connect_live`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_session_take_audio_reader(
+    session: *mut FbSession,
+) -> *mut FbAudioReader {
+    if session.is_null() {
+        return std::ptr::null_mut();
+    }
+    let s = unsafe { &mut *session };
+    s.audio_reader
+        .take()
+        .map_or(std::ptr::null_mut(), |r| Box::into_raw(Box::new(r)))
+}
+
+/// Real-time lock-free render entry point for `AVAudioSourceNode`.
+///
+/// # Safety
+/// `reader` must be valid, and `out_left` / `out_right` must be null or writable for `frame_count` `f32` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_audio_reader_render_planar_f32(
+    reader: *mut FbAudioReader,
+    host_ticks: u64,
+    output_latency_us: i64,
+    out_left: *mut f32,
+    out_right: *mut f32,
+    frame_count: u32,
+) -> u32 {
+    if reader.is_null() || frame_count == 0 {
+        return 0;
+    }
+    let r = unsafe { &mut *reader };
+    let frames = (frame_count as usize).min(MAX_RENDER_FRAMES);
+    let m_host_time_us = r.timebase.ticks_to_micros(host_ticks);
+    let scratch = &mut r.scratch_interleaved[..frames * 2];
+    let rendered =
+        r.renderer
+            .render_callback(&mut r.queue, m_host_time_us, output_latency_us, scratch);
+    if !out_left.is_null() && !out_right.is_null() {
+        for i in 0..frames {
+            unsafe {
+                *out_left.add(i) = scratch[i * 2];
+                *out_right.add(i) = scratch[i * 2 + 1];
+            }
+        }
+    } else if !out_left.is_null() {
+        for i in 0..frames {
+            unsafe {
+                *out_left.add(i) = 0.5 * (scratch[i * 2] + scratch[i * 2 + 1]);
+            }
+        }
+    }
+    rendered as u32
+}
+
+/// # Safety
+/// `reader` must be null or a pointer previously returned by `fb_session_take_audio_reader`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_audio_reader_free(reader: *mut FbAudioReader) {
+    if !reader.is_null() {
+        let _ = unsafe { Box::from_raw(reader) };
+    }
+}
+
+/// Advance the session's playhead from `MachTimebase::now_micros()` when audio output is muted.
+///
+/// # Safety
+/// `session` must be null or a valid `FbSession` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_session_advance_muted_clock(session: *mut FbSession) {
+    if session.is_null() {
+        return;
+    }
+    let s = unsafe { &mut *session };
+    let now_us = MachTimebase::system().now_micros();
+    if let Some(reader) = s.audio_reader.as_mut() {
+        let _ = reader
+            .renderer
+            .render_callback(&mut reader.queue, now_us, 0, &mut []);
+    } else {
+        match &mut s.kind {
+            SessionKind::Demo(demo) => {
+                demo.playhead_time_us
+                    .store(now_us - demo.latency_offset_us, Ordering::Release);
+            }
+            SessionKind::Live(live) => {
+                live.viewer
+                    .set_fallback_playhead(TimeUs(now_us - live.latency_offset_us));
+            }
+        }
+    }
+}
+
+/// # Safety
+/// `session` must be null or a valid `FbSession` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_session_poll_frame_json(session: *mut FbSession) -> *mut c_char {
+    if session.is_null() {
+        return std::ptr::null_mut();
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let s = unsafe { &mut *session };
+        let mut frame = match &s.kind {
+            SessionKind::Demo(demo) => {
+                let playhead = TimeUs(demo.playhead_time_us.load(Ordering::Acquire));
+                let slots = demo
+                    .state_buffer
+                    .lock()
+                    .map(|mut g| g.advance_to(playhead).clone())
+                    .unwrap_or_default();
+                let dynamic_club = slots
+                    .get(CLUB_BLUEPRINT_SLOT)
+                    .and_then(|e| e.value.as_str())
+                    .and_then(|kdl| ClubBlueprint::parse_kdl(kdl).ok());
+                let club_ref = dynamic_club.as_ref().unwrap_or(&demo.fallback_club);
+                let mut f = evaluate_scene(club_ref, &demo.timeline, playhead, &slots);
+                let override_pose = demo.self_pose.lock().ok().and_then(|g| *g);
+                f.divers = evaluate_demo_divers(f.beat.max(0.0), override_pose);
+                if demo.follow_self {
+                    f.follow_self = Some(true);
+                }
+                f
+            }
+            SessionKind::Live(live) => live.viewer.evaluate_current_scene(&live.fallback_club),
+        };
+        resolve_frame_bundle_paths(&mut frame, s.resources_dir.as_deref());
+        serde_json::to_string(&frame)
+            .ok()
+            .map_or(std::ptr::null_mut(), to_cstring_ptr)
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// # Safety
+/// `session` must be null or a valid `FbSession` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_session_send_pose(
+    session: *mut FbSession,
+    x: f32,
+    y: f32,
+    z: f32,
+    yaw_deg: f32,
+) {
+    if session.is_null() || !valid_pose([x, y, z], yaw_deg) {
+        return;
+    }
+    let s = unsafe { &mut *session };
+    match &s.kind {
+        SessionKind::Demo(demo) => {
+            if let Ok(mut guard) = demo.self_pose.lock() {
+                *guard = Some(([f64::from(x), 0.0, f64::from(z)], f64::from(yaw_deg)));
+            }
+        }
+        SessionKind::Live(live) => {
+            let _ = live
+                .rt
+                .block_on(live.viewer.send_pose([x, 0.0, z], yaw_deg));
+        }
+    }
+}
+
+/// # Safety
+/// `session` must be null or a pointer previously returned by `fb_session_*`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_session_free(session: *mut FbSession) {
+    if !session.is_null() {
+        let s = unsafe { Box::from_raw(session) };
+        if let SessionKind::Live(live) = s.kind {
+            let LiveSession { rt, viewer, .. } = *live;
+            rt.block_on(viewer.close());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::BurstServer;
+
+    fn take_rust_string(ptr: *mut c_char) -> String {
+        assert!(!ptr.is_null(), "expected non-null FFI C string");
+        let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+        unsafe { fb_string_free(ptr) };
+        s
+    }
+
+    // Memory: mem_1Chjegd5HWXea5vRG2XbaW
+    #[test]
+    fn ffi_avatar_mesh_json_is_valid_watertight_tetrahedron() {
+        let json = take_rust_string(fb_avatar_mesh_json());
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(val["vertices"].as_array().unwrap().len(), 258);
+        assert_eq!(val["normals"].as_array().unwrap().len(), 258);
+        assert_eq!(val["indices"].as_array().unwrap().len(), 512 * 3);
+    }
+
+    // Memory: mem_1Chjegd5HWXea5vRG2XbaW
+    #[test]
+    fn ffi_builtin_demo_produces_lockfree_audio_and_resolves_bundled_resources() {
+        let repo_root = CString::new(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let session = unsafe { fb_session_start_demo(repo_root.as_ptr(), true) };
+        assert!(
+            !session.is_null(),
+            "built-in demo session should start without sockets"
+        );
+
+        let reader = unsafe { fb_session_take_audio_reader(session) };
+        assert!(
+            !reader.is_null(),
+            "demo session should provide single-reader audio handle"
+        );
+        assert!(
+            unsafe { fb_session_take_audio_reader(session) }.is_null(),
+            "audio reader ownership can only be taken once"
+        );
+
+        // Wait briefly for producer thread to enqueue initial chunks, then render planar stereo frames
+        std::thread::sleep(Duration::from_millis(60));
+        let mut left = vec![0.0_f32; 480];
+        let mut right = vec![0.0_f32; 480];
+        #[cfg(target_vendor = "apple")]
+        let host_ticks = {
+            unsafe extern "C" {
+                fn mach_absolute_time() -> u64;
+            }
+            unsafe { mach_absolute_time() + 4_000_000 }
+        };
+        #[cfg(not(target_vendor = "apple"))]
+        let host_ticks = 200_000_000_u64;
+
+        let mut non_zero = false;
+        for step in 0..8_u64 {
+            let rendered = unsafe {
+                fb_audio_reader_render_planar_f32(
+                    reader,
+                    host_ticks + step * 500_000,
+                    10_000,
+                    left.as_mut_ptr(),
+                    right.as_mut_ptr(),
+                    480,
+                )
+            };
+            assert_eq!(rendered, 480);
+            if left.iter().chain(right.iter()).any(|&v| v.abs() > 1e-5) {
+                non_zero = true;
+                break;
+            }
+        }
+        assert!(
+            non_zero,
+            "built-in demo must synthesize non-silent 24/48 club audio"
+        );
+
+        unsafe { fb_session_send_pose(session, 2.5, 0.0, 4.0, -30.0) };
+        let frame_json = take_rust_string(unsafe { fb_session_poll_frame_json(session) });
+        let frame: EvaluatedSceneFrame = serde_json::from_str(&frame_json).unwrap();
+        assert_eq!(frame.divers.len(), 3);
+        let own = frame.divers.iter().find(|d| d.is_self).unwrap();
+        assert!((own.pos[0] - 2.5).abs() < 1e-4);
+        assert!((own.pos[2] - 4.0).abs() < 1e-4);
+
+        let mono = frame
+            .entities
+            .iter()
+            .find(|e| e.id == "dj-monolith" || e.id == "star-crest")
+            .unwrap();
+        let asset_path = PathBuf::from(mono.asset.as_deref().unwrap());
+        assert!(asset_path.is_absolute() && asset_path.exists());
+        let shader_path = PathBuf::from(mono.metal_path.as_deref().unwrap());
+        assert!(shader_path.is_absolute() && shader_path.exists());
+
+        unsafe { fb_audio_reader_free(reader) };
+        unsafe { fb_session_free(session) };
+    }
+
+    // Memory: mem_1Chjegd5HWXea5vRG2XbaW
+    #[test]
+    fn ffi_live_connect_reports_clean_error_and_connects_to_real_server() {
+        let bad_addr = CString::new("127.0.0.1:1").unwrap();
+        let name = CString::new("mako").unwrap();
+        let repo_root = CString::new(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let failed = unsafe {
+            fb_session_connect_live(
+                bad_addr.as_ptr(),
+                name.as_ptr(),
+                repo_root.as_ptr(),
+                std::ptr::null(),
+                40,
+                &mut err_ptr,
+            )
+        };
+        assert!(failed.is_null());
+        let err_msg = take_rust_string(err_ptr);
+        assert!(!err_msg.is_empty());
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt
+            .block_on(BurstServer::start(
+                "127.0.0.1:0",
+                Timeline::real_time(TimeUs(1_000_000)),
+            ))
+            .unwrap();
+        let live_addr = CString::new(server.local_addr().to_string()).unwrap();
+        let mut ok_err: *mut c_char = std::ptr::null_mut();
+        let session = unsafe {
+            fb_session_connect_live(
+                live_addr.as_ptr(),
+                name.as_ptr(),
+                repo_root.as_ptr(),
+                std::ptr::null(),
+                40,
+                &mut ok_err,
+            )
+        };
+        assert!(ok_err.is_null());
+        assert!(!session.is_null());
+
+        unsafe { fb_session_advance_muted_clock(session) };
+        let frame_json = take_rust_string(unsafe { fb_session_poll_frame_json(session) });
+        let frame: EvaluatedSceneFrame = serde_json::from_str(&frame_json).unwrap();
+        assert_eq!(frame.club_name, "mako-underground");
+        assert!(
+            frame
+                .divers
+                .iter()
+                .any(|d| d.is_self && d.display_name == "mako")
+        );
+
+        unsafe { fb_session_free(session) };
+        rt.block_on(server.shutdown());
+    }
+}

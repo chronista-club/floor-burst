@@ -19,3 +19,4 @@ pub mod wav;
 pub mod presence;
 
 pub mod avatar;
+pub mod ffi;

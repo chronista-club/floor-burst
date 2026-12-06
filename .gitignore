@@ -13,3 +13,10 @@
 
 # Local verification artifacts
 /artifacts/
+
+# Generated Xcode projects, asset PNGs, and build/archive outputs
+/dist/
+apps/apple/*.xcodeproj/
+apps/apple/build*/
+apps/apple/FloorBurst/Assets.xcassets/
+apps/apple/FloorBurst/AssetsVision.xcassets/
