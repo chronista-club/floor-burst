@@ -93,9 +93,33 @@ public enum SessionMode: Equatable, Sendable {
 
 @MainActor
 public final class FloorBurstEngine: ObservableObject {
+    public static let defaultLocalServer = "127.0.0.1:7880"
+    public static let lastServerKey = "floorburst.lastServerAddress"
+    public static let lastDisplayNameKey = "floorburst.lastDisplayName"
+    public static let recentServersKey = "floorburst.recentServers"
+
+    public let localization: LocalizationStore
+
     @Published public var mode: SessionMode = .idle
-    @Published public var serverAddress: String = "127.0.0.1:7880"
-    @Published public var displayName: String = ""
+    @Published public var serverAddress: String {
+        didSet {
+            defaults.set(serverAddress, forKey: Self.lastServerKey)
+        }
+    }
+    @Published public var displayName: String {
+        didSet {
+            defaults.set(displayName, forKey: Self.lastDisplayNameKey)
+        }
+    }
+    @Published public var recentServers: [String]
+    @Published public var demoPreset: DemoClubPreset = .autoSwap {
+        didSet {
+            if let ptr = sessionPtr, mode == .builtInDemo {
+                fb_session_set_demo_club_preset(ptr, demoPreset.rawValue)
+            }
+            refreshIdlePreview()
+        }
+    }
     @Published public var customClubURL: URL?
     @Published public var isMuted: Bool = false {
         didSet {
@@ -103,12 +127,18 @@ public final class FloorBurstEngine: ObservableObject {
         }
     }
     @Published public var latestFrame: EvaluatedSceneFrame?
+    @Published public private(set) var idlePreviewFrame: EvaluatedSceneFrame?
     @Published public var controls = DiverControls()
     @Published public var errorMessage: String?
     @Published public var showLobbySheet: Bool = true
 
+    public var renderedFrame: EvaluatedSceneFrame? {
+        latestFrame ?? idlePreviewFrame
+    }
+
     public let avatarMesh: AvatarMesh?
 
+    private let defaults: UserDefaults
     private var sessionPtr: OpaquePointer?
     private var sessionGeneration: UInt64 = 0
     private var audioEngine: AVAudioEngine?
@@ -119,7 +149,15 @@ public final class FloorBurstEngine: ObservableObject {
     private var lastPoseSentTime = 0.0
     private let decoder = JSONDecoder()
 
-    public init() {
+    public init(defaults: UserDefaults = .standard, localization: LocalizationStore? = nil) {
+        self.defaults = defaults
+        self.localization = localization ?? LocalizationStore(defaults: defaults)
+        let savedAddr = defaults.string(forKey: Self.lastServerKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.serverAddress = (savedAddr?.isEmpty == false) ? savedAddr! : Self.defaultLocalServer
+        self.displayName = defaults.string(forKey: Self.lastDisplayNameKey) ?? ""
+        self.recentServers = (defaults.stringArray(forKey: Self.recentServersKey) ?? [])
+            .filter { !$0.isEmpty && $0 != Self.defaultLocalServer }
+
         if let raw = fb_avatar_mesh_json() {
             defer { fb_string_free(raw) }
             let json = String(cString: raw)
@@ -127,9 +165,51 @@ public final class FloorBurstEngine: ObservableObject {
         } else {
             self.avatarMesh = nil
         }
+        refreshIdlePreview()
     }
 
-    public func startBuiltInDemo(followSelf: Bool = false) {
+    public func selectServerDestination(_ address: String) {
+        let cleaned = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        serverAddress = cleaned
+    }
+
+    public func recordRecentServer(_ address: String) {
+        let cleaned = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, cleaned != Self.defaultLocalServer else { return }
+        var updated = recentServers.filter { $0.caseInsensitiveCompare(cleaned) != .orderedSame }
+        updated.insert(cleaned, at: 0)
+        if updated.count > 5 {
+            updated = Array(updated.prefix(5))
+        }
+        recentServers = updated
+        defaults.set(updated, forKey: Self.recentServersKey)
+    }
+
+    public func removeRecentServer(_ address: String) {
+        recentServers.removeAll { $0.caseInsensitiveCompare(address) == .orderedSame }
+        defaults.set(recentServers, forKey: Self.recentServersKey)
+    }
+
+    private func refreshIdlePreview() {
+        let resPath = Bundle.main.resourceURL?.path
+        let raw: UnsafeMutablePointer<CChar>? = Self.withOptionalCString(resPath) { cRes in
+            fb_preview_club_frame_json(cRes, demoPreset.rawValue)
+        }
+        guard let raw else { return }
+        defer { fb_string_free(raw) }
+        let str = String(cString: raw)
+        if let data = str.data(using: .utf8),
+           let frame = try? decoder.decode(EvaluatedSceneFrame.self, from: data)
+        {
+            idlePreviewFrame = frame
+        }
+    }
+
+    public func startBuiltInDemo(followSelf: Bool = false, preset: DemoClubPreset? = nil) {
+        if let preset {
+            demoPreset = preset
+        }
         stopSession()
         errorMessage = nil
         controls = DiverControls()
@@ -144,10 +224,11 @@ public final class FloorBurstEngine: ObservableObject {
         }
 
         guard let ptr else {
-            errorMessage = "Could not start Built-in Club Demo."
+            errorMessage = localization.t(.demoStartError)
             mode = .idle
             return
         }
+        fb_session_set_demo_club_preset(ptr, demoPreset.rawValue)
         sessionPtr = ptr
         mode = .builtInDemo
         showLobbySheet = false
@@ -157,9 +238,10 @@ public final class FloorBurstEngine: ObservableObject {
     public func connectLive() {
         let addr = serverAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !addr.isEmpty else {
-            errorMessage = "Please enter a server address (e.g. 127.0.0.1:7880)."
+            errorMessage = localization.t(.emptyServerError)
             return
         }
+        recordRecentServer(addr)
         stopSession()
         let generation = sessionGeneration
         errorMessage = nil
@@ -185,7 +267,7 @@ public final class FloorBurstEngine: ObservableObject {
                 try kdlData.write(to: tmpURL, options: .atomic)
                 stagedCustomPath = tmpURL.path
             } catch {
-                errorMessage = "Could not read selected KDL file: \(error.localizedDescription)"
+                errorMessage = "\(localization.t(.kdlReadErrorPrefix)): \(error.localizedDescription)"
                 mode = .idle
                 showLobbySheet = true
                 return

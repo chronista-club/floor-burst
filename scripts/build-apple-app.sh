@@ -80,6 +80,9 @@ verify_macos_bundle() {
         echo "Expected non-empty NSLocalNetworkUsageDescription in macOS Info.plist" >&2
         exit 1
     fi
+    for loc_idx in 0 1 2; do
+        /usr/libexec/PlistBuddy -c "Print :CFBundleLocalizations:${loc_idx}" "$plist" >/dev/null
+    done
 
     # Verify App Sandbox entitlements embedded in binary signature (and absence of Sparkle)
     if [ -d "$app_path/Contents/Frameworks/Sparkle.framework" ]; then
@@ -132,6 +135,9 @@ verify_visionos_bundle() {
         echo "Expected non-empty NSLocalNetworkUsageDescription in visionOS Info.plist" >&2
         exit 1
     fi
+    for loc_idx in 0 1 2; do
+        /usr/libexec/PlistBuddy -c "Print :CFBundleLocalizations:${loc_idx}" "$plist" >/dev/null
+    done
     if grep -q "com.apple.security.app-sandbox" "$APPLE_DIR/FloorBurst/FloorBurstVision.entitlements"; then
         echo "macOS-only com.apple.security.app-sandbox must NOT be in FloorBurstVision.entitlements" >&2
         exit 1

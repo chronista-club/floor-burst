@@ -151,7 +151,8 @@ App Sandbox 準拠の macOS / visionOS Universal App（Bundle ID: `tech.anycreat
 ./scripts/build-apple-app.sh --archive-visionos
 ```
 
-- **Try Built-in Club Demo**: 初回起動時の Lobby シートからワンクリックで起動でき、外部の `field` サーバ無しでも 24-bit/48kHz 同期オーディオ・3D Club ホットスワップ・3 体の正四面体 Diver・カメラ／移動操作（macOS は WASD / 矢印 / `C`、visionOS は D-Pad ＋ `Spatial Club` の `RealityView` 立体空間）を確認できます。
+- **Dive into Built-in Club（内蔵クラブデモ）**: 起動直後から背面に 3D Club がプレビュー表示され、ロビーで会場プリセット（`Auto-Swap Set` / `Underground` / `Starlight Arena`）を選んでワンクリックで起動できます（デモ中も上部 HUD から即時切替可）。外部の `field` サーバ無しで 24-bit/48kHz 同期オーディオ・3 体の正四面体 Diver・カメラ／移動操作（macOS は WASD / 矢印 / `C`、visionOS は D-Pad ＋ `Spatial Club` の `RealityView` 立体空間）を確認できます。
+- **接続先プリセット＆履歴・3言語ライブ切り替え**: ロビーからローカル既定（`127.0.0.1:7880`）や接続履歴チップをワンクリック選択でき、右上の地球アイコン（または macOS メニューバー `Language`）から **English（既定）/ 日本語 / Deutsch** を再起動なしで切り替えられます。
 - **URL スキーム (`floorburst://`)**: `open "floorburst://demo"` で内蔵デモ、`open "floorburst://dive?host=127.0.0.1:7880&name=mako"` で指定 `field` サーバへ直接ダイブできます。
 
 ## Status log

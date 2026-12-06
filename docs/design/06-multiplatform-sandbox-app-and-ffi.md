@@ -35,9 +35,12 @@ visionOS では子プロセス生成（`Process`）が禁止されており、ma
 1. **所有権の分離によるリアルタイム安全性**:
    - `FbSession` 生成時に `fb_session_take_audio_reader(session)` で `FbAudioReader` を 1 度だけ取り出し、`AVAudioSourceNode` のレンダーブロックへ渡す。
    - `FbAudioReader` は内部に `RetainingQueue`（Reader 側）・`AudioRenderer`・事前確保済みインターリーブ作業バッファ（`16,384` float = 最大 `8,192` ステレオフレーム）を持ち、オーディオ RT スレッド上でロックもアロケーションも一切発生しない。
-2. **ソケット不要の Built-in Club Demo**:
+2. **ソケット不要の Built-in Club Demo ＆ アイドル 3D プレビュー**:
    - `network.server` エンタイトルメントを不要にするため、内蔵デモはローカル UDP ポートを bind せず、バックグラウンドスレッドから `QueueWriter` と `TimedStateBuffer` へ直接 24-bit/48kHz シンセチャンク・`.energy`・`.cue`・会場ホットスワップ（`mako-underground` ⇄ `starlight-arena`）を実時間ペーシングで供給する。
-3. **バンドル内アセット解決**:
+   - `fb_preview_club_frame_json` により、オーディオハードウェアを開く前のロビー待機状態（`.idle`）でも背面の `ClubSceneView` に `mako-underground` / `starlight-arena` の 3D 空間と 3 体の Diver を描画し、`fb_session_set_demo_club_preset`（`AtomicU8`）でデモ再生中も無瞬断で会場とコード進行セクションを切り替えられる。
+3. **3言語ライブ切り替え基盤（`Localization/AppLanguage.swift`）**:
+   - `LocalizationStore`（`@MainActor ObservableObject`）が `AppLanguage`（`en` [初回既定] / `ja` / `de`）を `UserDefaults`（`floorburst.appLanguage`）に保持し、ロビー右上・HUD・macOS メニューバーから再起動なしで全 UI 文言を即時切り替える。`FloorBurstEngine` の接続先履歴（`floorburst.recentServers`）も同様に注入可能な `UserDefaults` で管理し、単体テストの完全分離を保つ。
+4. **バンドル内アセット解決**:
    - KDL 内の相対パス（`assets/dj_monolith.obj`、`shaders/holo_core.metal`）は、`Bundle.main.resourceURL` から渡されたリソースディレクトリを基準に実ファイルが存在すれば絶対パスへ解決する。
 
 ## Packaging & TestFlight Pipeline (`apps/apple/project.yml`, `scripts/build-apple-app.sh`)

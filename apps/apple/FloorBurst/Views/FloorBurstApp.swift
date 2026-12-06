@@ -1,5 +1,5 @@
 // FloorBurstApp.swift — macOS & visionOS Multiplatform App Entry Point
-// Memory: mem_1ChjK5XawJnDTwUYUY7sL2, mem_1Chjegd5HWXea5vRG2XbaW
+// Memory: mem_1ChjK5XawJnDTwUYUY7sL2, mem_1Chjegd5HWXea5vRG2XbaW, mem_1Chm3iF2iSpTkDCF1KBjW3
 
 import SwiftUI
 
@@ -30,6 +30,17 @@ struct FloorBurstApp: App {
         }
         #if os(macOS)
         .defaultSize(width: 1180, height: 760)
+        .commands {
+            CommandMenu("Language") {
+                ForEach(AppLanguage.allCases) { lang in
+                    Button {
+                        engine.localization.language = lang
+                    } label: {
+                        Text(engine.localization.language == lang ? "✓ \(lang.displayName)" : lang.displayName)
+                    }
+                }
+            }
+        }
         #else
         .defaultSize(width: 1280, height: 820)
         #endif

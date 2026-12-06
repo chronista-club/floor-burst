@@ -12,9 +12,11 @@ typedef struct FbAudioReader FbAudioReader;
 typedef struct FbSession FbSession;
 
 char *fb_avatar_mesh_json(void);
+char *fb_preview_club_frame_json(const char *resources_dir_utf8, uint32_t preset_mode);
 void fb_string_free(char *ptr);
 
 FbSession *fb_session_start_demo(const char *resources_dir_utf8, bool follow_self);
+void fb_session_set_demo_club_preset(FbSession *session, uint32_t preset_mode);
 
 FbSession *fb_session_connect_live(
     const char *server_addr_utf8,

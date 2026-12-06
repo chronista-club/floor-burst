@@ -107,6 +107,22 @@ public struct AvatarMesh: Decodable, Sendable, Equatable {
     }
 }
 
+public enum DemoClubPreset: UInt32, CaseIterable, Identifiable, Sendable {
+    case autoSwap = 0
+    case underground = 1
+    case starlightArena = 2
+
+    public var id: UInt32 { rawValue }
+
+    public var symbolName: String {
+        switch self {
+        case .autoSwap: "sparkles.tv.fill"
+        case .underground: "cube.transparent.fill"
+        case .starlightArena: "star.circle.fill"
+        }
+    }
+}
+
 public enum DiveDeepLink: Equatable, Sendable {
     case demo
     case live(host: String, displayName: String?)
