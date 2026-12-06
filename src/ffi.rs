@@ -8,7 +8,7 @@
 use std::ffi::{CStr, CString, c_char};
 use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -54,6 +54,8 @@ type SelfPoseOverride = Option<([f64; 3], f64)>;
 struct DemoSession {
     timeline: Timeline,
     fallback_club: ClubBlueprint,
+    arena_club: ClubBlueprint,
+    preset_mode: Arc<AtomicU8>,
     playhead_time_us: Arc<AtomicI64>,
     latency_offset_us: i64,
     state_buffer: Arc<Mutex<TimedStateBuffer>>,
@@ -238,6 +240,65 @@ pub unsafe extern "C" fn fb_string_free(ptr: *mut c_char) {
     }
 }
 
+/// Evaluates a single socket-free, audio-free preview frame for the standalone Lobby background.
+/// `preset_mode`: `0` / `1` = `mako-underground`, `2` = `starlight-arena`.
+///
+/// # Safety
+/// `resources_dir_utf8` may be null or a valid NUL-terminated UTF-8 path.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_preview_club_frame_json(
+    resources_dir_utf8: *const c_char,
+    preset_mode: u32,
+) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let resources_dir = path_opt(resources_dir_utf8);
+        let kdl = if preset_mode == 2 {
+            BUILTIN_ARENA_KDL
+        } else {
+            BUILTIN_UNDERGROUND_KDL
+        };
+        let Ok(mut club) = ClubBlueprint::parse_kdl(kdl) else {
+            return std::ptr::null_mut();
+        };
+        resolve_club_bundle_paths(&mut club, resources_dir.as_deref());
+        let timeline = Timeline::with_bpm(128.0, TimeUs(0));
+        let mut state_buf = TimedStateBuffer::new();
+        for (rev, (slot, val)) in [
+            (
+                "stage",
+                json!({ "beat": 1, "color": "#00b4d8", "intensity": 2.0, "rot_y": 18.0, "pulse": 0.65 }),
+            ),
+            (
+                "laser",
+                json!({ "color": "#00f5d4", "intensity": 2.1, "pulse": 0.6 }),
+            ),
+            ("floor", json!({ "color": "#13293d", "intensity": 1.3 })),
+            ("camera", json!({ "rig": "wide" })),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            state_buf.schedule_update(TimedSlotUpdate {
+                slot: slot.to_string(),
+                entry: TimedSlotValue {
+                    rev: (rev + 1) as u64,
+                    at_time_us: TimeUs(0),
+                    at_beats: Beats(0),
+                    value: val,
+                },
+            });
+        }
+        let slots = state_buf.advance_to(TimeUs(0)).clone();
+        let mut frame = evaluate_scene(&club, &timeline, TimeUs(0), &slots);
+        frame.divers = demo_divers_at(0.5, None, DemoDiverNaming::BuiltInApp);
+        resolve_frame_bundle_paths(&mut frame, resources_dir.as_deref());
+        serde_json::to_string(&frame)
+            .ok()
+            .map_or(std::ptr::null_mut(), to_cstring_ptr)
+    })
+    .unwrap_or(std::ptr::null_mut())
+}
+
 /// # Safety
 /// `resources_dir_utf8` may be null or a valid NUL-terminated UTF-8 path.
 #[unsafe(no_mangle)]
@@ -250,6 +311,12 @@ pub unsafe extern "C" fn fb_session_start_demo(
         let Ok(fallback_club) = load_fallback_club(None, resources_dir.as_deref()) else {
             return std::ptr::null_mut();
         };
+        let Ok(mut arena_club) = ClubBlueprint::parse_kdl(BUILTIN_ARENA_KDL) else {
+            return std::ptr::null_mut();
+        };
+        resolve_club_bundle_paths(&mut arena_club, resources_dir.as_deref());
+        let preset_mode = Arc::new(AtomicU8::new(0));
+        let preset_bg = preset_mode.clone();
 
         let tb = MachTimebase::system();
         let now_us = tb.now_micros();
@@ -398,7 +465,11 @@ pub unsafe extern "C" fn fb_session_start_demo(
                     let beat_idx = beat_pos.floor() as u32;
                     let time_in_beat_sec =
                         (beat_pos.fract() * (micros_per_beat as f64)) / 1_000_000.0;
-                    let arena_section = (beat_idx / 8) % 2 == 1;
+                    let arena_section = match preset_bg.load(Ordering::Acquire) {
+                        1 => false,
+                        2 => true,
+                        _ => (beat_idx / 8) % 2 == 1,
+                    };
                     let (l, r) = synthesize_club_frame_s24(
                         beat_pos,
                         time_in_beat_sec,
@@ -464,6 +535,8 @@ pub unsafe extern "C" fn fb_session_start_demo(
         let demo = DemoSession {
             timeline,
             fallback_club,
+            arena_club,
+            preset_mode,
             playhead_time_us,
             latency_offset_us,
             state_buffer,
@@ -738,12 +811,24 @@ pub unsafe extern "C" fn fb_session_poll_frame_json(session: *mut FbSession) -> 
                     .lock()
                     .map(|mut g| g.advance_to(playhead).clone())
                     .unwrap_or_default();
-                let dynamic_club = slots
-                    .get(CLUB_BLUEPRINT_SLOT)
-                    .and_then(|e| e.value.as_str())
-                    .and_then(|kdl| ClubBlueprint::parse_kdl(kdl).ok());
-                let club_ref = dynamic_club.as_ref().unwrap_or(&demo.fallback_club);
+                let preset = demo.preset_mode.load(Ordering::Acquire);
+                let dynamic_club = if preset == 0 {
+                    slots
+                        .get(CLUB_BLUEPRINT_SLOT)
+                        .and_then(|e| e.value.as_str())
+                        .and_then(|kdl| ClubBlueprint::parse_kdl(kdl).ok())
+                } else {
+                    None
+                };
+                let club_ref = match preset {
+                    1 => &demo.fallback_club,
+                    2 => &demo.arena_club,
+                    _ => dynamic_club.as_ref().unwrap_or(&demo.fallback_club),
+                };
                 let mut f = evaluate_scene(club_ref, &demo.timeline, playhead, &slots);
+                if preset != 0 {
+                    f.cue = None;
+                }
                 let override_pose = demo.self_pose.lock().ok().and_then(|g| *g);
                 f.divers =
                     demo_divers_at(f.beat.max(0.0), override_pose, DemoDiverNaming::BuiltInApp);
@@ -760,6 +845,25 @@ pub unsafe extern "C" fn fb_session_poll_frame_json(session: *mut FbSession) -> 
             .map_or(std::ptr::null_mut(), to_cstring_ptr)
     }))
     .unwrap_or(std::ptr::null_mut())
+}
+
+/// Switches the Built-in Club Demo venue preset on the fly (`0` = Auto-Swap, `1` = Underground, `2` = Starlight Arena).
+///
+/// # Safety
+/// `session` must be null or a valid `FbSession` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_session_set_demo_club_preset(
+    session: *mut FbSession,
+    preset_mode: u32,
+) {
+    if session.is_null() {
+        return;
+    }
+    let s = unsafe { &mut *session };
+    if let SessionKind::Demo(demo) = &s.kind {
+        let clamped = (preset_mode.min(2)) as u8;
+        demo.preset_mode.store(clamped, Ordering::Release);
+    }
 }
 
 /// # Safety
@@ -1046,6 +1150,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         let mono = bp.entities.iter().find(|e| e.id == "dj-monolith").unwrap();
         assert!(Path::new(mono.model.asset.as_deref().unwrap()).is_absolute());
+
+        unsafe { fb_session_free(session) };
+    }
+
+    // Memory: mem_1Chm3iF2iSpTkDCF1KBjW3
+    #[test]
+    fn ffi_preview_and_demo_club_preset_switch_venues_immediately() {
+        let repo_root = CString::new(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let preview_ug =
+            take_rust_string(unsafe { fb_preview_club_frame_json(repo_root.as_ptr(), 1) });
+        let f_ug: EvaluatedSceneFrame = serde_json::from_str(&preview_ug).unwrap();
+        assert_eq!(f_ug.club_name, "mako-underground");
+        assert_eq!(f_ug.divers.len(), 3);
+
+        let preview_arena =
+            take_rust_string(unsafe { fb_preview_club_frame_json(repo_root.as_ptr(), 2) });
+        let f_ar: EvaluatedSceneFrame = serde_json::from_str(&preview_arena).unwrap();
+        assert_eq!(f_ar.club_name, "starlight-arena");
+
+        let session = unsafe { fb_session_start_demo(repo_root.as_ptr(), false) };
+        assert!(!session.is_null());
+
+        unsafe { fb_session_set_demo_club_preset(session, 2) };
+        let live_ar: EvaluatedSceneFrame = serde_json::from_str(&take_rust_string(unsafe {
+            fb_session_poll_frame_json(session)
+        }))
+        .unwrap();
+        assert_eq!(live_ar.club_name, "starlight-arena");
+
+        unsafe { fb_session_set_demo_club_preset(session, 1) };
+        let live_ug: EvaluatedSceneFrame = serde_json::from_str(&take_rust_string(unsafe {
+            fb_session_poll_frame_json(session)
+        }))
+        .unwrap();
+        assert_eq!(live_ug.club_name, "mako-underground");
 
         unsafe { fb_session_free(session) };
     }

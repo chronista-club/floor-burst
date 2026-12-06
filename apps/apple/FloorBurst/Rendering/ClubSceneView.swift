@@ -61,7 +61,7 @@ struct ClubSceneView: NSViewRepresentable {
 
     func updateNSView(_ nsView: InteractiveFloorSCNView, context: Context) {
         nsView.engine = engine
-        context.coordinator.apply(frame: engine.latestFrame, controls: engine.controls)
+        context.coordinator.apply(frame: engine.renderedFrame, controls: engine.controls)
     }
 }
 
@@ -86,7 +86,7 @@ struct ClubSceneView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: SCNView, context: Context) {
-        context.coordinator.apply(frame: engine.latestFrame, controls: engine.controls)
+        context.coordinator.apply(frame: engine.renderedFrame, controls: engine.controls)
     }
 }
 #endif

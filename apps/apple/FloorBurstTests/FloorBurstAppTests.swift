@@ -1,10 +1,17 @@
-// FloorBurstAppTests.swift — Multiplatform Unit Tests (Deep Links, Controls, FFI Avatar & Demo)
-// Memory: mem_1ChjK5XawJnDTwUYUY7sL2, mem_1Chjegd5HWXea5vRG2XbaW
+// FloorBurstAppTests.swift — Multiplatform Unit Tests (Deep Links, Controls, 3-Language i18n, Lobby Presets & FFI Demo)
+// Memory: mem_1ChjK5XawJnDTwUYUY7sL2, mem_1Chjegd5HWXea5vRG2XbaW, mem_1Chm3iF2iSpTkDCF1KBjW3
 
 import XCTest
 @testable import FloorBurst
 
 final class FloorBurstAppTests: XCTestCase {
+    private func makeIsolatedDefaults(_ label: String) -> UserDefaults {
+        let suite = "tech.anycreative.floorburst.tests.\(label).\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        return defaults
+    }
+
     func testDeepLinkParsesDemoAndLiveUrls() {
         XCTAssertEqual(
             DiveDeepLink.parse(url: URL(string: "floorburst://demo")!),
@@ -43,17 +50,73 @@ final class FloorBurstAppTests: XCTestCase {
     }
 
     @MainActor
-    func testEngineLoadsRoundedTetrahedronMeshAndRunsBuiltInDemo() async throws {
-        let engine = FloorBurstEngine()
+    func testLocalizationDefaultsToEnglishAndSwitchesLiveAcrossEnJaDe() {
+        let defaults = makeIsolatedDefaults("i18n")
+        let store = LocalizationStore(defaults: defaults)
+        XCTAssertEqual(store.language, .en, "Initial default language must be English (.en)")
+
+        for lang in AppLanguage.allCases {
+            for key in L10nKey.allCases {
+                let text = LocalizationStore.translate(key, language: lang)
+                XCTAssertFalse(text.isEmpty, "Missing translation for \(key) in \(lang)")
+            }
+        }
+
+        let enDive = store.t(.startBuiltInDemo)
+        store.language = .ja
+        let jaDive = store.t(.startBuiltInDemo)
+        store.language = .de
+        let deDive = store.t(.startBuiltInDemo)
+        XCTAssertNotEqual(enDive, jaDive)
+        XCTAssertNotEqual(enDive, deDive)
+        XCTAssertNotEqual(jaDive, deDive)
+
+        let reloaded = LocalizationStore(defaults: defaults)
+        XCTAssertEqual(reloaded.language, .de, "Selected language must persist across app launches")
+    }
+
+    @MainActor
+    func testLobbyIdlePreviewRecentServersAndLiveDemoVenueSwitching() async throws {
+        let defaults = makeIsolatedDefaults("engine")
+        let engine = FloorBurstEngine(defaults: defaults)
         XCTAssertEqual(engine.avatarMesh?.vertices.count, 258)
         XCTAssertEqual(engine.avatarMesh?.indices.count, 512 * 3)
 
-        engine.startBuiltInDemo(followSelf: true)
+        // Idle preview renders 3D Club stage on cold launch without opening audio session
+        XCTAssertEqual(engine.mode, .idle)
+        XCTAssertNotNil(engine.idlePreviewFrame)
+        XCTAssertEqual(engine.renderedFrame?.club_name, "mako-underground")
+        engine.demoPreset = .starlightArena
+        XCTAssertEqual(engine.renderedFrame?.club_name, "starlight-arena")
+
+        // Server destination presets & recent history persistence
+        engine.recordRecentServer("192.168.1.50:7880")
+        engine.recordRecentServer("club.example.net:7880")
+        engine.selectServerDestination("192.168.1.50:7880")
+        engine.displayName = "mako"
+
+        let reloaded = FloorBurstEngine(defaults: defaults)
+        XCTAssertEqual(reloaded.serverAddress, "192.168.1.50:7880")
+        XCTAssertEqual(reloaded.displayName, "mako")
+        XCTAssertEqual(reloaded.recentServers, ["club.example.net:7880", "192.168.1.50:7880"])
+        reloaded.removeRecentServer("192.168.1.50:7880")
+        XCTAssertEqual(reloaded.recentServers, ["club.example.net:7880"])
+
+        // Built-in Club Demo live venue preset switching
+        engine.startBuiltInDemo(followSelf: true, preset: .starlightArena)
         XCTAssertEqual(engine.mode, .builtInDemo)
-        try await Task.sleep(for: .milliseconds(120))
-        XCTAssertNotNil(engine.latestFrame, "Built-in demo must evaluate scene frames")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(engine.latestFrame?.club_name, "starlight-arena")
         XCTAssertEqual(engine.latestFrame?.divers?.count, 3, "Built-in demo must spawn 3 Divers")
+
+        engine.demoPreset = .underground
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(engine.latestFrame?.club_name, "mako-underground")
+
         engine.stopSession()
         XCTAssertEqual(engine.mode, .idle)
+        XCTAssertFalse(engine.controls.followSelf, "Stopping session must reset camera override for clean Lobby preview")
+        XCTAssertNil(engine.controls.position, "Stopping session must reset local floor position override")
+        XCTAssertNotNil(engine.renderedFrame, "Returning to Lobby keeps idle 3D preview visible")
     }
 }
