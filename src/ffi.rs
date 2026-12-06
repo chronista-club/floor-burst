@@ -5,7 +5,6 @@
 //!
 //! Memory: `mem_1ChjK5XawJnDTwUYUY7sL2`, `mem_1Chjegd5HWXea5vRG2XbaW`
 
-use std::f64::consts::PI;
 use std::ffi::{CStr, CString, c_char};
 use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
@@ -16,10 +15,11 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::audio::{AudioChunk, DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE, S24_MAX, s24_to_f32};
+use crate::audio::{AudioChunk, DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE, s24_to_f32};
 use crate::club::{CLUB_BLUEPRINT_SLOT, ClubBlueprint, EvaluatedSceneFrame, evaluate_scene};
+use crate::demo_synth::{DemoDiverNaming, demo_divers_at, synthesize_club_frame_s24};
 use crate::macos_audio::MachTimebase;
-use crate::presence::{EvaluatedDiver, valid_pose};
+use crate::presence::valid_pose;
 use crate::queue::RetainingQueue;
 use crate::renderer::AudioRenderer;
 use crate::signals::{CUE_SLOT, ENERGY_SLOT, EnergySignal};
@@ -119,14 +119,18 @@ fn path_opt(ptr: *const c_char) -> Option<PathBuf> {
     cstr_opt(ptr).map(PathBuf::from)
 }
 
-fn resolve_single_resource(raw: &str, resources_dir: Option<&Path>) -> String {
+fn is_readable_file(path: &Path) -> bool {
+    std::fs::File::open(path).is_ok()
+}
+
+fn resolve_single_resource_in_dirs(raw: &str, search_dirs: &[&Path]) -> String {
     let p = Path::new(raw);
-    if p.is_absolute() && p.exists() {
+    if p.is_absolute() && is_readable_file(p) {
         return raw.to_string();
     }
-    if let Some(base) = resources_dir {
+    for base in search_dirs {
         let direct = base.join(p);
-        if direct.exists() {
+        if is_readable_file(&direct) {
             return direct.to_string_lossy().into_owned();
         }
         if let Some(name) = p.file_name() {
@@ -137,7 +141,7 @@ fn resolve_single_resource(raw: &str, resources_dir: Option<&Path>) -> String {
                 base.join("assets").join(name),
                 base.join("shaders").join(name),
             ] {
-                if candidate.exists() {
+                if is_readable_file(&candidate) {
                     return candidate.to_string_lossy().into_owned();
                 }
             }
@@ -146,24 +150,30 @@ fn resolve_single_resource(raw: &str, resources_dir: Option<&Path>) -> String {
     raw.to_string()
 }
 
-pub fn resolve_club_bundle_paths(club: &mut ClubBlueprint, resources_dir: Option<&Path>) {
+fn resolve_club_paths_in_dirs(club: &mut ClubBlueprint, search_dirs: &[&Path]) {
     for ent in &mut club.entities {
         if let Some(asset) = &ent.model.asset {
-            ent.model.asset = Some(resolve_single_resource(asset, resources_dir));
+            ent.model.asset = Some(resolve_single_resource_in_dirs(asset, search_dirs));
         }
         if let Some(metal) = &ent.shader.metal_path {
-            ent.shader.metal_path = Some(resolve_single_resource(metal, resources_dir));
+            ent.shader.metal_path = Some(resolve_single_resource_in_dirs(metal, search_dirs));
         }
     }
 }
 
+pub fn resolve_club_bundle_paths(club: &mut ClubBlueprint, resources_dir: Option<&Path>) {
+    let dirs: Vec<&Path> = resources_dir.into_iter().collect();
+    resolve_club_paths_in_dirs(club, &dirs);
+}
+
 fn resolve_frame_bundle_paths(frame: &mut EvaluatedSceneFrame, resources_dir: Option<&Path>) {
+    let dirs: Vec<&Path> = resources_dir.into_iter().collect();
     for ent in &mut frame.entities {
         if let Some(asset) = &ent.asset {
-            ent.asset = Some(resolve_single_resource(asset, resources_dir));
+            ent.asset = Some(resolve_single_resource_in_dirs(asset, &dirs));
         }
         if let Some(metal) = &ent.metal_path {
-            ent.metal_path = Some(resolve_single_resource(metal, resources_dir));
+            ent.metal_path = Some(resolve_single_resource_in_dirs(metal, &dirs));
         }
     }
 }
@@ -177,8 +187,14 @@ fn load_fallback_club(
             .map_err(|e| format!("failed to read club {}: {e}", custom.display()))?;
         let mut bp =
             ClubBlueprint::parse_kdl(&kdl).map_err(|e| format!("invalid club KDL: {e}"))?;
-        let parent = custom.parent().or(resources_dir);
-        resolve_club_bundle_paths(&mut bp, parent);
+        let mut dirs: Vec<&Path> = Vec::new();
+        if let Some(parent) = custom.parent() {
+            dirs.push(parent);
+        }
+        if let Some(res) = resources_dir {
+            dirs.push(res);
+        }
+        resolve_club_paths_in_dirs(&mut bp, &dirs);
         return Ok(bp);
     }
     if let Some(base) = resources_dir {
@@ -200,102 +216,6 @@ fn load_fallback_club(
         .map_err(|e| format!("built-in club parse error: {e}"))?;
     resolve_club_bundle_paths(&mut bp, resources_dir);
     Ok(bp)
-}
-
-fn synthesize_demo_frame_s24(beat_pos: f64, time_in_beat_sec: f64, beat_index: u32) -> (i32, i32) {
-    let kick_env = (-time_in_beat_sec * 13.5).exp();
-    let kick_freq = 46.0 + 99.0 * (-time_in_beat_sec * 38.0).exp();
-    let kick = (2.0 * PI * kick_freq * time_in_beat_sec).sin() * kick_env * 0.52;
-
-    let fract = beat_pos.fract();
-    let hat = if fract >= 0.5 {
-        let hat_t = (fract - 0.5) * 0.46875;
-        let hat_env = (-hat_t * 45.0).exp();
-        let m1 = (2.0 * PI * 3410.0 * time_in_beat_sec).sin();
-        let m2 = (2.0 * PI * 5870.0 * time_in_beat_sec + m1 * 2.3).sin();
-        let m3 = (2.0 * PI * 8190.0 * time_in_beat_sec + m2 * 1.9).sin();
-        m3 * hat_env * 0.14
-    } else {
-        0.0
-    };
-
-    let step_16th = ((fract * 4.0).floor() as usize) % 4;
-    let step_fract = (fract * 4.0).fract();
-    let arp_env = (1.0 - step_fract * 0.75).max(0.1);
-    let arena_section = (beat_index / 8) % 2 == 1;
-    let arp_notes = if !arena_section {
-        [110.0, 130.81, 164.81, 220.0]
-    } else {
-        [146.83, 185.00, 220.0, 293.66]
-    };
-    let arp_freq = arp_notes[step_16th];
-    let arp = ((2.0 * PI * arp_freq * time_in_beat_sec).sin() * 1.6).tanh() * arp_env * 0.18;
-
-    let chord_freqs: [f64; 3] = match (arena_section, beat_index % 4) {
-        (false, 0 | 1) => [220.0, 261.63, 329.63],
-        (false, _) => [174.61, 220.0, 261.63],
-        (true, 0 | 1) => [293.66, 369.99, 440.0],
-        (true, _) => [329.63, 415.30, 493.88],
-    };
-    let stab_env = (1.0 - (fract * 0.80)).max(0.20);
-    let mut left_chord = 0.0;
-    let mut right_chord = 0.0;
-    for (i, &freq) in chord_freqs.iter().enumerate() {
-        let detune = 1.0 + (i as f64 - 1.0) * 0.002;
-        left_chord += (2.0 * PI * freq * time_in_beat_sec).sin();
-        right_chord += (2.0 * PI * (freq * detune) * time_in_beat_sec).sin();
-    }
-    left_chord = (left_chord / 3.0) * stab_env * 0.25;
-    right_chord = (right_chord / 3.0) * stab_env * 0.25;
-
-    let left = ((kick + arp + hat * 0.8 + left_chord).clamp(-0.95, 0.95) * (S24_MAX as f64)) as i32;
-    let right =
-        ((kick + arp + hat * 1.2 + right_chord).clamp(-0.95, 0.95) * (S24_MAX as f64)) as i32;
-    (left, right)
-}
-
-fn evaluate_demo_divers(beat: f64, self_override: Option<([f64; 3], f64)>) -> Vec<EvaluatedDiver> {
-    let t = beat * PI / 8.0;
-    let stage_focus = [0.25 * t.sin(), -2.2];
-    [
-        (-1.5 * t.cos(), 3.0 - 0.55 * t.sin(), "#36d6ff"),
-        (-0.9 * t.sin(), 3.5 + 0.75 * (1.0 - t.cos()), "#ff73c6"),
-        (1.5 * t.cos(), 3.0 + 0.55 * t.sin(), "#a4ff83"),
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(i, (x, z, color))| {
-        if i == 0
-            && let Some((pos, yaw_deg)) = self_override
-        {
-            return EvaluatedDiver {
-                diver_id: 1,
-                display_name: "you (demo)".into(),
-                identity_kind: "guest".into(),
-                pos,
-                yaw_deg,
-                color: color.into(),
-                is_self: true,
-            };
-        }
-        let dx = stage_focus[0] - x;
-        let dz = stage_focus[1] - z;
-        let yaw_deg = (-dx).atan2(-dz).to_degrees();
-        EvaluatedDiver {
-            diver_id: i as u64 + 1,
-            display_name: if i == 0 {
-                "you (demo)".into()
-            } else {
-                format!("diver-{:02}", i + 1)
-            },
-            identity_kind: "guest".into(),
-            pos: [x, 0.0, z],
-            yaw_deg,
-            color: color.into(),
-            is_self: i == 0,
-        }
-    })
-    .collect()
 }
 
 #[unsafe(no_mangle)]
@@ -478,7 +398,14 @@ pub unsafe extern "C" fn fb_session_start_demo(
                     let beat_idx = beat_pos.floor() as u32;
                     let time_in_beat_sec =
                         (beat_pos.fract() * (micros_per_beat as f64)) / 1_000_000.0;
-                    let (l, r) = synthesize_demo_frame_s24(beat_pos, time_in_beat_sec, beat_idx);
+                    let arena_section = (beat_idx / 8) % 2 == 1;
+                    let (l, r) = synthesize_club_frame_s24(
+                        beat_pos,
+                        time_in_beat_sec,
+                        beat_idx,
+                        arena_section,
+                        1.0,
+                    );
                     for s in [l, r] {
                         let v = f64::from(s24_to_f32(s).abs());
                         sq_sum += v * v;
@@ -659,10 +586,39 @@ pub unsafe extern "C" fn fb_session_take_audio_reader(
         .map_or(std::ptr::null_mut(), |r| Box::into_raw(Box::new(r)))
 }
 
+/// Restores ownership of `reader` back to `session` when audio hardware startup fails,
+/// so `fb_session_advance_muted_clock` continues draining the lock-free `RetainingQueue`.
+///
+/// # Safety
+/// `session` must be null or a valid `FbSession` pointer; `reader` must be null or a pointer
+/// returned by `fb_session_take_audio_reader` that is no longer referenced by any RT thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_session_restore_audio_reader(
+    session: *mut FbSession,
+    reader: *mut FbAudioReader,
+) {
+    if reader.is_null() {
+        return;
+    }
+    let owned = unsafe { *Box::from_raw(reader) };
+    if !session.is_null() {
+        let s = unsafe { &mut *session };
+        s.audio_reader = Some(owned);
+    }
+}
+
+unsafe fn zero_f32_range(ptr: *mut f32, start: usize, end: usize) {
+    if !ptr.is_null() && end > start {
+        unsafe {
+            std::slice::from_raw_parts_mut(ptr.add(start), end - start).fill(0.0);
+        }
+    }
+}
+
 /// Real-time lock-free render entry point for `AVAudioSourceNode`.
 ///
 /// # Safety
-/// `reader` must be valid, and `out_left` / `out_right` must be null or writable for `frame_count` `f32` elements.
+/// `reader` may be null or valid, and `out_left` / `out_right` must be null or writable for `frame_count` `f32` elements.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_audio_reader_render_planar_f32(
     reader: *mut FbAudioReader,
@@ -672,12 +628,24 @@ pub unsafe extern "C" fn fb_audio_reader_render_planar_f32(
     out_right: *mut f32,
     frame_count: u32,
 ) -> u32 {
-    if reader.is_null() || frame_count == 0 {
+    let total = frame_count as usize;
+    if total == 0 {
+        return 0;
+    }
+    if reader.is_null() {
+        unsafe {
+            zero_f32_range(out_left, 0, total);
+            zero_f32_range(out_right, 0, total);
+        }
         return 0;
     }
     let r = unsafe { &mut *reader };
-    let frames = (frame_count as usize).min(MAX_RENDER_FRAMES);
-    let m_host_time_us = r.timebase.ticks_to_micros(host_ticks);
+    let frames = total.min(MAX_RENDER_FRAMES);
+    let m_host_time_us = if host_ticks == 0 {
+        r.timebase.now_micros()
+    } else {
+        r.timebase.ticks_to_micros(host_ticks)
+    };
     let scratch = &mut r.scratch_interleaved[..frames * 2];
     let rendered =
         r.renderer
@@ -689,11 +657,27 @@ pub unsafe extern "C" fn fb_audio_reader_render_planar_f32(
                 *out_right.add(i) = scratch[i * 2 + 1];
             }
         }
+        unsafe {
+            zero_f32_range(out_left, frames, total);
+            zero_f32_range(out_right, frames, total);
+        }
     } else if !out_left.is_null() {
         for i in 0..frames {
             unsafe {
                 *out_left.add(i) = 0.5 * (scratch[i * 2] + scratch[i * 2 + 1]);
             }
+        }
+        unsafe {
+            zero_f32_range(out_left, frames, total);
+        }
+    } else if !out_right.is_null() {
+        for i in 0..frames {
+            unsafe {
+                *out_right.add(i) = 0.5 * (scratch[i * 2] + scratch[i * 2 + 1]);
+            }
+        }
+        unsafe {
+            zero_f32_range(out_right, frames, total);
         }
     }
     rendered as u32
@@ -761,7 +745,8 @@ pub unsafe extern "C" fn fb_session_poll_frame_json(session: *mut FbSession) -> 
                 let club_ref = dynamic_club.as_ref().unwrap_or(&demo.fallback_club);
                 let mut f = evaluate_scene(club_ref, &demo.timeline, playhead, &slots);
                 let override_pose = demo.self_pose.lock().ok().and_then(|g| *g);
-                f.divers = evaluate_demo_divers(f.beat.max(0.0), override_pose);
+                f.divers =
+                    demo_divers_at(f.beat.max(0.0), override_pose, DemoDiverNaming::BuiltInApp);
                 if demo.follow_self {
                     f.follow_self = Some(true);
                 }
@@ -975,5 +960,93 @@ mod tests {
 
         unsafe { fb_session_free(session) };
         rt.block_on(server.shutdown());
+    }
+
+    // Memory: mem_1Chjegd5HWXea5vRG2XbaW
+    #[test]
+    fn ffi_render_zero_fills_oversized_or_null_buffers_and_restored_reader_drains_muted_clock() {
+        let mut left = vec![1.0_f32; MAX_RENDER_FRAMES + 64];
+        let mut right = vec![-1.0_f32; MAX_RENDER_FRAMES + 64];
+
+        // Null reader must zero-fill the entire caller buffer
+        let rendered_null = unsafe {
+            fb_audio_reader_render_planar_f32(
+                std::ptr::null_mut(),
+                0,
+                10_000,
+                left.as_mut_ptr(),
+                right.as_mut_ptr(),
+                left.len() as u32,
+            )
+        };
+        assert_eq!(rendered_null, 0);
+        assert!(left.iter().all(|&v| v == 0.0));
+        assert!(right.iter().all(|&v| v == 0.0));
+
+        let repo_root = CString::new(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let session = unsafe { fb_session_start_demo(repo_root.as_ptr(), false) };
+        assert!(!session.is_null());
+        let reader = unsafe { fb_session_take_audio_reader(session) };
+        assert!(!reader.is_null());
+
+        // 1) During preroll, oversized frame_count (> MAX_RENDER_FRAMES) zeroes the entire buffer
+        left.fill(42.0);
+        right.fill(-42.0);
+        let _ = unsafe {
+            fb_audio_reader_render_planar_f32(
+                reader,
+                0,
+                10_000,
+                left.as_mut_ptr(),
+                right.as_mut_ptr(),
+                left.len() as u32,
+            )
+        };
+        assert!(left.iter().all(|&v| v == 0.0));
+        assert!(right.iter().all(|&v| v == 0.0));
+
+        // 2) After preroll (120ms), host_ticks == 0 fallback renders audio AND zeroes tail [MAX_RENDER_FRAMES..]
+        std::thread::sleep(Duration::from_millis(120));
+        left.fill(42.0);
+        right.fill(-42.0);
+        let rendered = unsafe {
+            fb_audio_reader_render_planar_f32(
+                reader,
+                0,
+                10_000,
+                left.as_mut_ptr(),
+                right.as_mut_ptr(),
+                left.len() as u32,
+            )
+        };
+        assert!(
+            rendered > 0,
+            "host_ticks == 0 must fall back to MachTimebase::now_micros()"
+        );
+        assert!(left[MAX_RENDER_FRAMES..].iter().all(|&v| v == 0.0));
+        assert!(right[MAX_RENDER_FRAMES..].iter().all(|&v| v == 0.0));
+
+        // Returning the reader on simulated AVAudioEngine.start() failure lets muted clock drain it
+        unsafe { fb_session_restore_audio_reader(session, reader) };
+        unsafe { fb_session_advance_muted_clock(session) };
+        let frame_json = take_rust_string(unsafe { fb_session_poll_frame_json(session) });
+        assert!(frame_json.contains("mako-underground") || frame_json.contains("starlight-arena"));
+
+        // Custom KDL in an isolated temp dir falls back to bundled assets/shaders in resources_dir
+        let tmp_dir =
+            std::env::temp_dir().join(format!("fb_ffi_custom_kdl_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let isolated_kdl = tmp_dir.join("custom.kdl");
+        std::fs::write(&isolated_kdl, BUILTIN_UNDERGROUND_KDL).unwrap();
+        let bp = load_fallback_club(
+            Some(&isolated_kdl),
+            Some(Path::new(env!("CARGO_MANIFEST_DIR"))),
+        )
+        .expect("custom KDL should parse and resolve bundled assets");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mono = bp.entities.iter().find(|e| e.id == "dj-monolith").unwrap();
+        assert!(Path::new(mono.model.asset.as_deref().unwrap()).is_absolute());
+
+        unsafe { fb_session_free(session) };
     }
 }

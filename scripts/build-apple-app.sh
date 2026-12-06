@@ -74,6 +74,12 @@ verify_macos_bundle() {
         echo "Expected URL scheme floorburst, got $scheme" >&2
         exit 1
     fi
+    local local_net_desc
+    local_net_desc="$(/usr/libexec/PlistBuddy -c 'Print :NSLocalNetworkUsageDescription' "$plist")"
+    if [ -z "$local_net_desc" ]; then
+        echo "Expected non-empty NSLocalNetworkUsageDescription in macOS Info.plist" >&2
+        exit 1
+    fi
 
     # Verify App Sandbox entitlements embedded in binary signature (and absence of Sparkle)
     if [ -d "$app_path/Contents/Frameworks/Sparkle.framework" ]; then
@@ -118,6 +124,16 @@ verify_visionos_bundle() {
     scheme="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' "$plist")"
     if [ "$scheme" != "floorburst" ]; then
         echo "Expected visionOS URL scheme floorburst, got $scheme" >&2
+        exit 1
+    fi
+    local local_net_desc
+    local_net_desc="$(/usr/libexec/PlistBuddy -c 'Print :NSLocalNetworkUsageDescription' "$plist")"
+    if [ -z "$local_net_desc" ]; then
+        echo "Expected non-empty NSLocalNetworkUsageDescription in visionOS Info.plist" >&2
+        exit 1
+    fi
+    if grep -q "com.apple.security.app-sandbox" "$APPLE_DIR/FloorBurst/FloorBurstVision.entitlements"; then
+        echo "macOS-only com.apple.security.app-sandbox must NOT be in FloorBurstVision.entitlements" >&2
         exit 1
     fi
     echo "    ✓ visionOS bundle verified ($bundle_id)"

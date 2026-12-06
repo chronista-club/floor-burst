@@ -27,21 +27,30 @@ struct SpatialClubImmersiveView: View {
 
     var body: some View {
         RealityView { content in
-            if spatial.tetraMesh == nil, let avatar = engine.avatarMesh {
-                var desc = MeshDescriptor(name: "rounded-tetrahedron")
-                desc.positions = MeshBuffers.Positions(
-                    avatar.vertices.map { SIMD3<Float>(Float($0[0]), Float($0[1]), Float($0[2])) }
-                )
-                desc.normals = MeshBuffers.Normals(
-                    avatar.normals.map { SIMD3<Float>(Float($0[0]), Float($0[1]), Float($0[2])) }
-                )
-                desc.primitives = .triangles(avatar.indices)
-                spatial.tetraMesh = try? await MeshResource(from: [desc])
-            }
+            ensureTetraMesh()
             content.add(spatial.root)
         } update: { _ in
             guard let frame = engine.latestFrame else { return }
+            ensureTetraMesh()
             updateSpatialScene(frame: frame)
+        }
+    }
+
+    private func ensureTetraMesh() {
+        guard spatial.tetraMesh == nil, let avatar = engine.avatarMesh else { return }
+        var desc = MeshDescriptor(name: "rounded-tetrahedron")
+        desc.positions = MeshBuffers.Positions(
+            avatar.vertices.map { SIMD3<Float>(Float($0[0]), Float($0[1]), Float($0[2])) }
+        )
+        desc.normals = MeshBuffers.Normals(
+            avatar.normals.map { SIMD3<Float>(Float($0[0]), Float($0[1]), Float($0[2])) }
+        )
+        desc.primitives = .triangles(avatar.indices)
+        if let generated = try? MeshResource.generate(from: [desc]) {
+            spatial.tetraMesh = generated
+            for node in spatial.diverNodes.values {
+                node.model?.mesh = generated
+            }
         }
     }
 

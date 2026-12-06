@@ -22,6 +22,8 @@
     <string>$(CURRENT_PROJECT_VERSION)</string>
     <key>ITSAppUsesNonExemptEncryption</key>
     <false/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>FloorBurst connects to a FloorBurst Field server on your local network to stream synchronized 24-bit/48kHz audio and 3D club space.</string>
     <key>UIApplicationSceneManifest</key>
     <dict>
         <key>UIApplicationPreferredDefaultSceneSessionRole</key>

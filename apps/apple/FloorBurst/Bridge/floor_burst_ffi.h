@@ -26,6 +26,7 @@ FbSession *fb_session_connect_live(
 );
 
 FbAudioReader *fb_session_take_audio_reader(FbSession *session);
+void fb_session_restore_audio_reader(FbSession *session, FbAudioReader *reader);
 
 uint32_t fb_audio_reader_render_planar_f32(
     FbAudioReader *reader,

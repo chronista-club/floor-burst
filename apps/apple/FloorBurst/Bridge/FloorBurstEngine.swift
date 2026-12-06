@@ -13,14 +13,23 @@ private struct ConnectError: Error, Sendable {
 /// Retains `FbAudioReader *` for the exact lifetime of `AVAudioSourceNode`'s RT render closure.
 /// Freed automatically only after `AVAudioEngine` detaches & releases the source node.
 private final class AudioReaderBox: @unchecked Sendable {
-    let ptr: OpaquePointer
+    private(set) var ptr: OpaquePointer?
 
     init(_ ptr: OpaquePointer) {
         self.ptr = ptr
     }
 
+    /// Reclaims ownership before `AVAudioEngine` starts if hardware initialization throws.
+    func reclaimBeforeStart() -> OpaquePointer? {
+        let taken = ptr
+        ptr = nil
+        return taken
+    }
+
     deinit {
-        fb_audio_reader_free(ptr)
+        if let ptr {
+            fb_audio_reader_free(ptr)
+        }
     }
 }
 
@@ -30,15 +39,33 @@ private func makeRealtimeAudioSourceNode(
     format: AVAudioFormat,
     readerPtr: OpaquePointer,
     outputLatencyUs: Int64
-) -> AVAudioSourceNode {
+) -> (AVAudioSourceNode, AudioReaderBox) {
     let readerBox = AudioReaderBox(readerPtr)
-    return AVAudioSourceNode(format: format) { _, timestamp, frameCount, audioBufferList -> OSStatus in
+    let node = AVAudioSourceNode(format: format) { _, timestamp, frameCount, audioBufferList -> OSStatus in
+        let requiredBytes = frameCount * UInt32(MemoryLayout<Float>.size)
         let buffers = UnsafeMutableAudioBufferListPointer(audioBufferList)
-        let left = buffers.count > 0 ? buffers[0].mData?.assumingMemoryBound(to: Float.self) : nil
-        let right = buffers.count > 1 ? buffers[1].mData?.assumingMemoryBound(to: Float.self) : nil
+        for i in 0..<buffers.count {
+            if let data = buffers[i].mData, buffers[i].mDataByteSize > 0 {
+                memset(data, 0, Int(buffers[i].mDataByteSize))
+            }
+        }
+        guard let activeReader = readerBox.ptr else {
+            return noErr
+        }
+        let left: UnsafeMutablePointer<Float>? =
+            (buffers.count > 0 && buffers[0].mDataByteSize >= requiredBytes)
+            ? buffers[0].mData?.assumingMemoryBound(to: Float.self)
+            : nil
+        let right: UnsafeMutablePointer<Float>? =
+            (buffers.count > 1 && buffers[1].mDataByteSize >= requiredBytes)
+            ? buffers[1].mData?.assumingMemoryBound(to: Float.self)
+            : nil
+        let hostTicks = timestamp.pointee.mFlags.contains(.hostTimeValid)
+            ? timestamp.pointee.mHostTime
+            : 0
         _ = fb_audio_reader_render_planar_f32(
-            readerBox.ptr,
-            timestamp.pointee.mHostTime,
+            activeReader,
+            hostTicks,
             outputLatencyUs,
             left,
             right,
@@ -46,6 +73,7 @@ private func makeRealtimeAudioSourceNode(
         )
         return noErr
     }
+    return (node, readerBox)
 }
 
 /// Defined at file scope (outside `@MainActor`) so Objective-C `Timer` block invocation
@@ -82,6 +110,7 @@ public final class FloorBurstEngine: ObservableObject {
     public let avatarMesh: AvatarMesh?
 
     private var sessionPtr: OpaquePointer?
+    private var sessionGeneration: UInt64 = 0
     private var audioEngine: AVAudioEngine?
     private var sourceNode: AVAudioSourceNode?
     private var audioHardwareRunning = false
@@ -132,33 +161,53 @@ public final class FloorBurstEngine: ObservableObject {
             return
         }
         stopSession()
+        let generation = sessionGeneration
         errorMessage = nil
         controls = DiverControls()
-        mode = .connecting(addr)
 
         let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let resPath = Bundle.main.resourceURL?.path
-        let customURL = customClubURL
+
+        // Copy any user-picked security-scoped KDL synchronously on @MainActor into our Sandbox tmp dir
+        // so overlapping background connection tasks never race on start/stopAccessingSecurityScopedResource().
+        var stagedCustomPath: String?
+        if let customURL = customClubURL {
+            let scoped = customURL.startAccessingSecurityScopedResource()
+            defer {
+                if scoped {
+                    customURL.stopAccessingSecurityScopedResource()
+                }
+            }
+            do {
+                let kdlData = try Data(contentsOf: customURL)
+                let tmpURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("floorburst-custom-\(generation).kdl")
+                try kdlData.write(to: tmpURL, options: .atomic)
+                stagedCustomPath = tmpURL.path
+            } catch {
+                errorMessage = "Could not read selected KDL file: \(error.localizedDescription)"
+                mode = .idle
+                showLobbySheet = true
+                return
+            }
+        }
+
+        mode = .connecting(addr)
+        let tempPathToClean = stagedCustomPath
 
         Task {
             let result = await Task.detached(priority: .userInitiated) { () -> Result<UInt, ConnectError> in
-                var scopedAccess = false
-                if let customURL {
-                    scopedAccess = customURL.startAccessingSecurityScopedResource()
-                }
                 defer {
-                    if scopedAccess, let customURL {
-                        customURL.stopAccessingSecurityScopedResource()
+                    if let tempPathToClean {
+                        try? FileManager.default.removeItem(atPath: tempPathToClean)
                     }
                 }
-
                 var errOut: UnsafeMutablePointer<CChar>?
-                let customPath = customURL?.path
 
                 let rawSession = addr.withCString { cAddr in
                     name.withCString { cName in
                         Self.withOptionalCString(resPath) { cRes in
-                            Self.withOptionalCString(customPath) { cCustom in
+                            Self.withOptionalCString(tempPathToClean) { cCustom in
                                 fb_session_connect_live(
                                     cAddr,
                                     name.isEmpty ? nil : cName,
@@ -182,8 +231,8 @@ public final class FloorBurstEngine: ObservableObject {
                 return .failure(ConnectError(message: "Failed to connect to \(addr)"))
             }.value
 
-            // Guard against cancellation if user switched sessions while connecting
-            guard self.mode == .connecting(addr) else {
+            // Guard against stale completion if user switched or retried sessions while connecting
+            guard self.sessionGeneration == generation, self.mode == .connecting(addr) else {
                 if case .success(let rawBits) = result, let stale = OpaquePointer(bitPattern: rawBits) {
                     fb_session_free(stale)
                 }
@@ -223,6 +272,7 @@ public final class FloorBurstEngine: ObservableObject {
     }
 
     public func stopSession() {
+        sessionGeneration &+= 1
         pollTimer?.invalidate()
         pollTimer = nil
 
@@ -295,7 +345,7 @@ public final class FloorBurstEngine: ObservableObject {
         let latencySec = engine.outputNode.presentationLatency
         #endif
         let outputLatencyUs = Int64(max(latencySec, 0.010) * 1_000_000.0)
-        let node = makeRealtimeAudioSourceNode(
+        let (node, readerBox) = makeRealtimeAudioSourceNode(
             format: format,
             readerPtr: readerPtr,
             outputLatencyUs: outputLatencyUs
@@ -312,6 +362,9 @@ public final class FloorBurstEngine: ObservableObject {
             return true
         } catch {
             engine.detach(node)
+            if let reclaimed = readerBox.reclaimBeforeStart() {
+                fb_session_restore_audio_reader(session, reclaimed)
+            }
             return false
         }
     }

@@ -308,6 +308,10 @@ struct ContentView: View {
                             .padding(.vertical, 4)
                     }
                     .buttonStyle(.borderedProminent)
+                    .disabled({
+                        if case .connecting = engine.mode { return true }
+                        return false
+                    }())
                 }
             }
 

@@ -19,4 +19,5 @@ pub mod wav;
 pub mod presence;
 
 pub mod avatar;
+pub mod demo_synth;
 pub mod ffi;

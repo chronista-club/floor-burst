@@ -14,7 +14,7 @@
 - 統一 Bundle ID 構成（Team: `ANYCREATIVE, K.K.` / `3EQKG4B352`、App Store Connect 1 枠同居 Universal App）:
   - macOS & visionOS 共通: `tech.anycreative.floorburst`
 - Rust コア（`libfloor_burst.a`）の `aarch64-apple-darwin` / `aarch64-apple-visionos` / `aarch64-apple-visionos-sim` 共通 `staticlib` C-FFI 化（既存の `cargo run -- server / feed / view / demo` CLI は無変更で維持）
-- App Sandbox Entitlements（`com.apple.security.app-sandbox`, `com.apple.security.network.client`, `com.apple.security.files.user-selected.read-only`、Sparkle 不使用）および `ITSAppUsesNonExemptEncryption = false`
+- macOS App Sandbox Entitlements（`com.apple.security.app-sandbox`, `com.apple.security.network.client`, `com.apple.security.files.user-selected.read-only`、Sparkle 不使用；OS 標準サンドボックスの visionOS は macOS 専用キーを含めない）、`NSLocalNetworkUsageDescription`、および `ITSAppUsesNonExemptEncryption = false`
 - ワンクリック Live Dive UI（`floorburst://dive?host=...&name=...` URL スキーム対応）＋ Apple App Review（Guideline 2.1）対策のオフライン完結「Built-in Club Demo」モード
 - visionOS でのウィンドウ 3D 描画に加え、`ImmersiveSpace`（`RealityView`）による空間立体 Club モード
 - macOS / visionOS アプリアイコン（visionOS 3 層 `solidimagestack` 含む）およびビルド・バンドル検証・Archive / `.pkg` 生成スクリプト

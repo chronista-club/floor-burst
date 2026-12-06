@@ -1,7 +1,6 @@
 //! floor-burst CLI — Feeder ──▶ Field Server ──▶ Mac / Vision Pro Native 3D Viewer (実機 CoreAudio + KDL ClubBlueprint 駆動 + 60fps MP4 録画)。
 //! Memory: `mem_1ChYqoEqzifLSKCqyQU1UG`, `mem_1ChYxxosvCqYLVQsM9dS2z`
 
-use std::f64::consts::PI;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -10,8 +9,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use floor_burst::audio::{AudioChunk, DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE, S24_MAX, s24_to_f32};
+use floor_burst::audio::{AudioChunk, DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE, s24_to_f32};
 use floor_burst::club::{CLUB_BLUEPRINT_SLOT, ClubBlueprint, evaluate_scene};
+use floor_burst::demo_synth::DemoDiverNaming;
 use floor_burst::macos_audio::MachTimebase;
 use floor_burst::signals::{ENERGY_SLOT, EnergySignal};
 use floor_burst::timeline::{Beats, MICROBEATS_PER_BEAT, TimeUs, Timeline};
@@ -586,69 +586,20 @@ fn synthesize_club_frame_s24(
     beat_index: u32,
     total_beats: u32,
 ) -> (i32, i32) {
-    // 1. 4-on-the-floor Kick drum: punchy pitch envelope 145Hz -> 46Hz
-    let kick_env = (-time_in_beat_sec * 13.5).exp();
-    let kick_freq = 46.0 + 99.0 * (-time_in_beat_sec * 38.0).exp();
-    let kick = (2.0 * PI * kick_freq * time_in_beat_sec).sin() * kick_env * 0.52;
-
-    // 2. Crisp off-beat hi-hat on the "&" of each beat (beat_fract in 0.5..1.0)
-    let fract = beat_pos.fract();
-    let hat = if fract >= 0.5 {
-        let hat_t = (fract - 0.5) * 0.46875;
-        let hat_env = (-hat_t * 45.0).exp();
-        // Metallic multi-inharmonic FM shimmer
-        let m1 = (2.0 * PI * 3410.0 * time_in_beat_sec).sin();
-        let m2 = (2.0 * PI * 5870.0 * time_in_beat_sec + m1 * 2.3).sin();
-        let m3 = (2.0 * PI * 8190.0 * time_in_beat_sec + m2 * 1.9).sin();
-        m3 * hat_env * 0.14
-    } else {
-        0.0
-    };
-
-    // 3. 16th-note rolling bass / arpeggio
-    let step_16th = ((fract * 4.0).floor() as usize) % 4;
-    let step_fract = (fract * 4.0).fract();
-    let arp_env = (1.0 - step_fract * 0.75).max(0.1);
     let second_half = beat_index >= (total_beats / 2).max(1);
-    let arp_notes = if !second_half {
-        [110.0, 130.81, 164.81, 220.0] // Am arp
-    } else {
-        [146.83, 185.00, 220.0, 293.66] // D major Arena burst arp!
-    };
-    let arp_freq = arp_notes[step_16th];
-    let arp = ((2.0 * PI * arp_freq * time_in_beat_sec).sin() * 1.6).tanh() * arp_env * 0.18;
-
-    // 4. Stereo detuned chord progression
-    let chord_freqs: [f64; 3] = match (second_half, beat_index % 4) {
-        (false, 0 | 1) => [220.0, 261.63, 329.63], // Am
-        (false, _) => [174.61, 220.0, 261.63],     // Fmaj
-        (true, 0 | 1) => [293.66, 369.99, 440.0],  // Dmaj (Arena Drop!)
-        (true, _) => [329.63, 415.30, 493.88],     // Emaj lift
-    };
-    let stab_env = (1.0 - (fract * 0.80)).max(0.20);
-    let mut left_chord = 0.0;
-    let mut right_chord = 0.0;
-    for (i, &freq) in chord_freqs.iter().enumerate() {
-        let detune = 1.0 + (i as f64 - 1.0) * 0.002;
-        left_chord += (2.0 * PI * freq * time_in_beat_sec).sin();
-        right_chord += (2.0 * PI * (freq * detune) * time_in_beat_sec).sin();
-    }
-    left_chord = (left_chord / 3.0) * stab_env * 0.25;
-    right_chord = (right_chord / 3.0) * stab_env * 0.25;
-
-    // Smooth fade-out at the very end of the final beat
     let remaining_beats = (total_beats as f64) - beat_pos;
     let master_fade = if remaining_beats < 0.25 {
         (remaining_beats / 0.25).clamp(0.0, 1.0)
     } else {
         1.0
     };
-
-    let left = (((kick + arp + hat * 0.8 + left_chord) * master_fade).clamp(-0.95, 0.95)
-        * (S24_MAX as f64)) as i32;
-    let right = (((kick + arp + hat * 1.2 + right_chord) * master_fade).clamp(-0.95, 0.95)
-        * (S24_MAX as f64)) as i32;
-    (left, right)
+    floor_burst::demo_synth::synthesize_club_frame_s24(
+        beat_pos,
+        time_in_beat_sec,
+        beat_index,
+        second_half,
+        master_fade,
+    )
 }
 
 fn spawn_macos_3d_viewer(
@@ -720,30 +671,7 @@ fn demo_divers() -> Vec<floor_burst::presence::EvaluatedDiver> {
 }
 
 fn demo_divers_at(beat: f64) -> Vec<floor_burst::presence::EvaluatedDiver> {
-    let t = beat * PI / 8.0;
-    let stage_focus = [0.25 * t.sin(), -2.2];
-    [
-        (-1.5 * t.cos(), 3.0 - 0.55 * t.sin(), "#36d6ff"),
-        (-0.9 * t.sin(), 3.5 + 0.75 * (1.0 - t.cos()), "#ff73c6"),
-        (1.5 * t.cos(), 3.0 + 0.55 * t.sin(), "#a4ff83"),
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(i, (x, z, color))| {
-        let dx = stage_focus[0] - x;
-        let dz = stage_focus[1] - z;
-        let yaw_deg = (-dx).atan2(-dz).to_degrees();
-        floor_burst::presence::EvaluatedDiver {
-            diver_id: i as u64 + 1,
-            display_name: format!("demo-{:04}", i + 1),
-            identity_kind: "guest".into(),
-            pos: [x, 0., z],
-            yaw_deg,
-            color: color.into(),
-            is_self: i == 0,
-        }
-    })
-    .collect()
+    floor_burst::demo_synth::demo_divers_at(beat, None, DemoDiverNaming::CliFixture)
 }
 
 #[allow(clippy::too_many_arguments)]
