@@ -160,24 +160,65 @@ echo "==> [2/4] Generating FloorBurst.xcodeproj via xcodegen (v${CARGO_VERSION},
 if [ "$MODE" = "archive-macos" ]; then
     mkdir -p "$DIST_DIR"
     ARCHIVE_PATH="$DIST_DIR/FloorBurst-macOS.xcarchive"
-    rm -rf "$ARCHIVE_PATH"
+    EXPORT_DIR="$DIST_DIR/export-macos"
+    EXPORT_PLIST="$DIST_DIR/ExportOptions-macOS.plist"
+    rm -rf "$ARCHIVE_PATH" "$EXPORT_DIR"
     echo "==> [3/4] Archiving FloorBurst (macOS) for App Store / TestFlight -> $ARCHIVE_PATH"
-    xcodebuild -project "$APPLE_DIR/FloorBurst.xcodeproj" \
-        -scheme FloorBurst \
-        -configuration Release \
-        -destination "generic/platform=macOS" \
-        -archivePath "$ARCHIVE_PATH" \
-        MARKETING_VERSION="$CARGO_VERSION" \
-        CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
-        -allowProvisioningUpdates \
-        archive
-    verify_macos_bundle "$ARCHIVE_PATH/Products/Applications/FloorBurst.app"
-    if security find-identity -v | grep -q "3rd Party Mac Developer Installer"; then
-        PKG_PATH="$DIST_DIR/FloorBurst-${CARGO_VERSION}.pkg"
-        productbuild --component "$ARCHIVE_PATH/Products/Applications/FloorBurst.app" /Applications \
-            --sign "3rd Party Mac Developer Installer" "$PKG_PATH"
+    if grep -ql "FloorBurst Mac App Store" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"/* 2>/dev/null; then
+        xcodebuild -project "$APPLE_DIR/FloorBurst.xcodeproj" \
+            -scheme FloorBurst \
+            -configuration Release \
+            -destination "generic/platform=macOS" \
+            -archivePath "$ARCHIVE_PATH" \
+            MARKETING_VERSION="$CARGO_VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="Apple Distribution: ANYCREATIVE, K.K. (3EQKG4B352)" \
+            PROVISIONING_PROFILE_SPECIFIER="FloorBurst Mac App Store" \
+            archive
+        cat > "$EXPORT_PLIST" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>method</key>
+    <string>app-store-connect</string>
+    <key>teamID</key>
+    <string>3EQKG4B352</string>
+    <key>signingStyle</key>
+    <string>manual</string>
+    <key>signingCertificate</key>
+    <string>Apple Distribution</string>
+    <key>installerSigningCertificate</key>
+    <string>3rd Party Mac Developer Installer</string>
+    <key>provisioningProfiles</key>
+    <dict>
+        <key>tech.anycreative.floorburst</key>
+        <string>FloorBurst Mac App Store</string>
+    </dict>
+</dict>
+</plist>
+PLIST
+        xcodebuild -exportArchive \
+            -archivePath "$ARCHIVE_PATH" \
+            -exportOptionsPlist "$EXPORT_PLIST" \
+            -exportPath "$EXPORT_DIR"
+        PKG_PATH="$DIST_DIR/FloorBurst-${CARGO_VERSION}-macos.pkg"
+        cp "$EXPORT_DIR/FloorBurst.pkg" "$PKG_PATH"
+        verify_macos_bundle "$ARCHIVE_PATH/Products/Applications/FloorBurst.app"
+        pkgutil --check-signature "$PKG_PATH"
         echo "✅ Created signed MAS TestFlight installer: $PKG_PATH"
     else
+        xcodebuild -project "$APPLE_DIR/FloorBurst.xcodeproj" \
+            -scheme FloorBurst \
+            -configuration Release \
+            -destination "generic/platform=macOS" \
+            -archivePath "$ARCHIVE_PATH" \
+            MARKETING_VERSION="$CARGO_VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            -allowProvisioningUpdates \
+            archive
+        verify_macos_bundle "$ARCHIVE_PATH/Products/Applications/FloorBurst.app"
         echo "✅ Created macOS Archive: $ARCHIVE_PATH (open in Xcode Organizer to Distribute to TestFlight / App Store Connect)"
     fi
     exit 0
@@ -186,19 +227,64 @@ fi
 if [ "$MODE" = "archive-visionos" ]; then
     mkdir -p "$DIST_DIR"
     ARCHIVE_PATH="$DIST_DIR/FloorBurst-visionOS.xcarchive"
-    rm -rf "$ARCHIVE_PATH"
+    EXPORT_DIR="$DIST_DIR/export-visionos"
+    EXPORT_PLIST="$DIST_DIR/ExportOptions-visionOS.plist"
+    rm -rf "$ARCHIVE_PATH" "$EXPORT_DIR"
     echo "==> [3/4] Archiving FloorBurstVision (visionOS) for App Store / TestFlight -> $ARCHIVE_PATH"
-    xcodebuild -project "$APPLE_DIR/FloorBurst.xcodeproj" \
-        -scheme FloorBurstVision \
-        -configuration Release \
-        -destination "generic/platform=visionOS" \
-        -archivePath "$ARCHIVE_PATH" \
-        MARKETING_VERSION="$CARGO_VERSION" \
-        CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
-        -allowProvisioningUpdates \
-        archive
-    verify_visionos_bundle "$ARCHIVE_PATH/Products/Applications/FloorBurst.app"
-    echo "✅ Created visionOS Archive: $ARCHIVE_PATH (open in Xcode Organizer to Distribute to TestFlight / App Store Connect)"
+    if grep -ql "FloorBurst iOS App Store" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"/* 2>/dev/null; then
+        xcodebuild -project "$APPLE_DIR/FloorBurst.xcodeproj" \
+            -scheme FloorBurstVision \
+            -configuration Release \
+            -destination "generic/platform=visionOS" \
+            -archivePath "$ARCHIVE_PATH" \
+            MARKETING_VERSION="$CARGO_VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="Apple Distribution: ANYCREATIVE, K.K. (3EQKG4B352)" \
+            PROVISIONING_PROFILE_SPECIFIER="FloorBurst iOS App Store" \
+            archive
+        verify_visionos_bundle "$ARCHIVE_PATH/Products/Applications/FloorBurst.app"
+        cat > "$EXPORT_PLIST" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>method</key>
+    <string>app-store-connect</string>
+    <key>teamID</key>
+    <string>3EQKG4B352</string>
+    <key>signingStyle</key>
+    <string>manual</string>
+    <key>signingCertificate</key>
+    <string>Apple Distribution</string>
+    <key>provisioningProfiles</key>
+    <dict>
+        <key>tech.anycreative.floorburst</key>
+        <string>FloorBurst iOS App Store</string>
+    </dict>
+</dict>
+</plist>
+PLIST
+        xcodebuild -exportArchive \
+            -archivePath "$ARCHIVE_PATH" \
+            -exportOptionsPlist "$EXPORT_PLIST" \
+            -exportPath "$EXPORT_DIR"
+        IPA_PATH="$DIST_DIR/FloorBurst-${CARGO_VERSION}-visionos.ipa"
+        cp "$EXPORT_DIR/FloorBurst.ipa" "$IPA_PATH"
+        echo "✅ Created signed visionOS TestFlight package: $IPA_PATH"
+    else
+        xcodebuild -project "$APPLE_DIR/FloorBurst.xcodeproj" \
+            -scheme FloorBurstVision \
+            -configuration Release \
+            -destination "generic/platform=visionOS" \
+            -archivePath "$ARCHIVE_PATH" \
+            MARKETING_VERSION="$CARGO_VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            -allowProvisioningUpdates \
+            archive
+        verify_visionos_bundle "$ARCHIVE_PATH/Products/Applications/FloorBurst.app"
+        echo "✅ Created visionOS Archive: $ARCHIVE_PATH (open in Xcode Organizer to Distribute to TestFlight / App Store Connect)"
+    fi
     exit 0
 fi
 
