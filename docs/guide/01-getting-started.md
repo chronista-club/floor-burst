@@ -98,11 +98,11 @@ WAV は PCM16/24/32 または IEEE float32、mono/stereo に対応します。PC
 
 `.club` が未設定なら `--club` の KDL（既定 underground-floor）が使われます。
 mute も音声キューを消費し、ホスト時刻 - latency の再生ヘッドで空間を評価します。
-Server が継続している間は、Viewer の再入場・Feeder の次の演奏が可能です。演者は一度に一人を想定しています。
+Server が継続している間は、Viewer の再入場・複数 Performer（例: `Ladyland` の音声投入と `DarkNight` の照明・空間演出の同時接続）が可能です。
 
 ### 名前・移動・視点
 
-`--name` を省くと `guest-0001` のような名前が割り当てられます。表示名は32文字までで、制御文字は除去します。現在の入室は Guest。Creo ID の認証は将来の拡張です。
+未認証のローカル公開時（または `join_token` に `handle` が無い場合）に `--name` を省くと `guest-0001` のような名前が割り当てられます。表示名は32文字までで、制御文字は除去します。Chronista Hub 発行の EdDSA `join_token`（`--jwks` / `--token`）で入室した場合は Creo ID の `@handle` と `persona.color`（`#RRGGBB`）が 3D アバターに反映されます。
 
 各 Viewer のウィンドウをクリックして操作します。
 

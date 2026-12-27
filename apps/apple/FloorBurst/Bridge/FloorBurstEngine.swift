@@ -385,14 +385,13 @@ public final class FloorBurstEngine: ObservableObject {
         guard let link = DiveDeepLink.parse(url: url) else { return }
         switch link {
         case .demo:
+            joinToken = ""
             startBuiltInDemo(followSelf: false)
         case .live(let host, let field, let token, let name):
-            if let field {
-                targetField = field
-            }
-            if let token {
-                joinToken = token
-            }
+            // Treat every incoming deep link as a clean navigation intent so a prior
+            // volatile bearer join_token or targetField is never leaked to a new host.
+            targetField = field ?? ""
+            joinToken = token ?? ""
             if let name {
                 displayName = name
             }
