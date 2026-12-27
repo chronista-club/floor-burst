@@ -11,6 +11,7 @@ final class SpatialClubState {
     let root = Entity()
     var entityNodes: [String: ModelEntity] = [:]
     var diverNodes: [UInt64: ModelEntity] = [:]
+    var diverVisuals: [UInt64: DiverVisualKey] = [:]
     var currentClubName = ""
     var tetraMesh: MeshResource?
 
@@ -111,17 +112,31 @@ struct SpatialClubImmersiveView: View {
         let incomingDivers = Set(divers.map(\.diver_id))
         for id in Array(spatial.diverNodes.keys) where !incomingDivers.contains(id) {
             spatial.diverNodes.removeValue(forKey: id)?.removeFromParent()
+            spatial.diverVisuals.removeValue(forKey: id)
         }
 
         let avatarMesh = spatial.tetraMesh ?? .generateSphere(radius: 0.35)
         for diver in divers where diver.pos.count == 3 {
+            let visualKey = DiverVisualKey(
+                displayName: diver.display_name,
+                identityKind: diver.identity_kind,
+                color: diver.color,
+                isSelf: diver.is_self
+            )
             let node: ModelEntity
-            if let existing = spatial.diverNodes[diver.diver_id] {
+            if let existing = spatial.diverNodes[diver.diver_id],
+               spatial.diverVisuals[diver.diver_id] == visualKey
+            {
+                node = existing
+            } else if let existing = spatial.diverNodes[diver.diver_id] {
+                existing.model?.materials = [makeMaterial(hex: diver.color, emissive: 0.35)]
+                spatial.diverVisuals[diver.diver_id] = visualKey
                 node = existing
             } else {
                 node = ModelEntity(mesh: avatarMesh, materials: [makeMaterial(hex: diver.color, emissive: 0.35)])
                 spatial.root.addChild(node)
                 spatial.diverNodes[diver.diver_id] = node
+                spatial.diverVisuals[diver.diver_id] = visualKey
             }
             let p = diver.is_self
                 ? (engine.controls.position ?? SIMD3(diver.pos[0], diver.pos[1], diver.pos[2]))

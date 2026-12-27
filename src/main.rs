@@ -10,6 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use floor_burst::audio::{AudioChunk, DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE, s24_to_f32};
+use floor_burst::auth::{AuthPolicy, FieldKey, JwksStore};
 use floor_burst::club::{CLUB_BLUEPRINT_SLOT, ClubBlueprint, evaluate_scene};
 use floor_burst::demo_synth::DemoDiverNaming;
 use floor_burst::macos_audio::MachTimebase;
@@ -37,6 +38,12 @@ enum Command {
         listen: String,
         #[arg(long, value_parser = parse_bpm)]
         bpm: Option<f64>,
+        /// 開く会場アドレス（`~<name>` または `@<owner>~<name>`、既定 `~hq`）
+        #[arg(long, default_value = "~hq", value_parser = parse_field_key)]
+        field: FieldKey,
+        /// Chronista Hub の Ed25519 公開鍵セット（RFC 8037 JWKS JSON）。指定時は join_token 検証を有効化し非 loopback 待ち受けを許可
+        #[arg(long)]
+        jwks: Option<PathBuf>,
     },
     /// Club と WAV または内蔵シンセを実時間で送出
     Feed(FeedArgs),
@@ -74,6 +81,12 @@ enum Command {
 struct FeedArgs {
     #[arg(long, default_value = "127.0.0.1:7880")]
     connect: SocketAddr,
+    /// 送出先の会場アドレス（`~<name>` または `@<owner>~<name>`）
+    #[arg(long, value_parser = parse_field_key)]
+    field: Option<FieldKey>,
+    /// Chronista Hub 発行の短命 `join_token`（省略時は環境変数 `FLOOR_BURST_JOIN_TOKEN` / `CLUB_FIELD_JOIN_TOKEN`）
+    #[arg(long)]
+    token: Option<String>,
     #[arg(long, default_value = "clubs/underground-floor.kdl")]
     club: PathBuf,
     #[arg(long)]
@@ -96,6 +109,12 @@ struct ViewArgs {
     name: Option<String>,
     #[arg(long, default_value = "127.0.0.1:7880")]
     connect: SocketAddr,
+    /// 入場する会場アドレス（`~<name>` または `@<owner>~<name>`）
+    #[arg(long, value_parser = parse_field_key)]
+    field: Option<FieldKey>,
+    /// Chronista Hub 発行の短命 `join_token`（省略時は環境変数 `FLOOR_BURST_JOIN_TOKEN` / `CLUB_FIELD_JOIN_TOKEN`）
+    #[arg(long)]
+    token: Option<String>,
     #[arg(long, default_value = "clubs/underground-floor.kdl")]
     club: PathBuf,
     #[arg(long)]
@@ -116,13 +135,34 @@ fn parse_bpm(value: &str) -> std::result::Result<f64, String> {
     Ok(bpm)
 }
 
-async fn run_server(listen: &str, bpm: Option<f64>) -> Result<()> {
+fn parse_field_key(value: &str) -> std::result::Result<FieldKey, String> {
+    FieldKey::parse(value).map_err(|e| e.to_string())
+}
+
+fn resolve_join_token(explicit: Option<String>) -> Option<String> {
+    explicit
+        .or_else(|| std::env::var("FLOOR_BURST_JOIN_TOKEN").ok())
+        .or_else(|| std::env::var("CLUB_FIELD_JOIN_TOKEN").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+async fn run_server(
+    listen: &str,
+    bpm: Option<f64>,
+    field: FieldKey,
+    jwks_path: Option<&Path>,
+) -> Result<()> {
     let now = TimeUs(MachTimebase::system().now_micros());
     let timeline = match bpm {
         Some(bpm) => Timeline::with_bpm(bpm, now),
         None => Timeline::real_time(now),
     };
-    let server = BurstServer::start(listen, timeline).await?;
+    let auth = match jwks_path {
+        Some(path) => AuthPolicy::Jwks(std::sync::Arc::new(JwksStore::from_file(path)?)),
+        None => AuthPolicy::OpenLocal,
+    };
+    let server = BurstServer::start_with_auth(listen, timeline, field.clone(), auth).await?;
     // Register the signal handler before announcing readiness.
     let stop = tokio::signal::ctrl_c();
     tokio::pin!(stop);
@@ -133,12 +173,14 @@ async fn run_server(listen: &str, bpm: Option<f64>) -> Result<()> {
     }
     match bpm {
         Some(bpm) => println!(
-            "floor-burst Server listening on {} (BPM: {bpm})",
-            server.local_addr()
+            "floor-burst Server listening on {} [{}] (BPM: {bpm})",
+            server.local_addr(),
+            server.field_key()
         ),
         None => println!(
-            "floor-burst Server listening on {} (TimeUs Free-Time)",
-            server.local_addr()
+            "floor-burst Server listening on {} [{}] (TimeUs Free-Time)",
+            server.local_addr(),
+            server.field_key()
         ),
     }
     let result = stop.await;
@@ -185,7 +227,9 @@ async fn run_feed(args: FeedArgs) -> Result<()> {
             audio.sample_rate
         );
     }
-    let feeder = BurstFeeder::connect(args.connect).await?;
+    let token = resolve_join_token(args.token);
+    let feeder =
+        BurstFeeder::connect_with_auth(args.connect, args.field.as_ref(), token.as_deref()).await?;
     let origin = TimeUs(MachTimebase::system().now_micros() + 120_000);
     let effective_bpm = if wav.is_some() {
         args.bpm
@@ -370,8 +414,15 @@ fn send_viewer_line(output: &mut impl Write, line: &str) -> std::io::Result<bool
 
 async fn run_view(args: ViewArgs) -> Result<()> {
     let fallback = ClubBlueprint::parse_kdl(&read_club(&args.club)?)?;
-    let mut viewer =
-        BurstViewer::join_as(args.connect, args.latency_ms as i64 * 1000, args.name).await?;
+    let token = resolve_join_token(args.token);
+    let mut viewer = BurstViewer::join_with_auth(
+        args.connect,
+        args.latency_ms as i64 * 1000,
+        args.name,
+        args.field.as_ref(),
+        token,
+    )
+    .await?;
     let result = async {
         let hw = if args.mute {
             None
@@ -550,7 +601,12 @@ async fn main() -> Result<()> {
         record: None,
         follow_self: false,
     }) {
-        Command::Server { listen, bpm } => run_server(&listen, bpm).await?,
+        Command::Server {
+            listen,
+            bpm,
+            field,
+            jwks,
+        } => run_server(&listen, bpm, field, jwks.as_deref()).await?,
         Command::Feed(args) => run_feed(args).await?,
         Command::View(args) => run_view(args).await?,
         Command::Demo {

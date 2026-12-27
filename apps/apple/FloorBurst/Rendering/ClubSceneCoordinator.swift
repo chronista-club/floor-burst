@@ -30,6 +30,13 @@ func platformColor(fromHex hex: String, scale: CGFloat = 1.0) -> PlatformColor {
     return PlatformColor(red: r, green: g, blue: b, alpha: 1.0)
 }
 
+struct DiverVisualKey: Equatable {
+    let displayName: String
+    let identityKind: String
+    let color: String
+    let isSelf: Bool
+}
+
 @MainActor
 final class ClubSceneCoordinator {
     let scene = SCNScene()
@@ -38,6 +45,7 @@ final class ClubSceneCoordinator {
 
     private var avatarGeometry: SCNGeometry?
     private var diverNodes: [UInt64: SCNNode] = [:]
+    private(set) var diverVisuals: [UInt64: DiverVisualKey] = [:]
     private var currentClubName = ""
     private var entityNodes: [String: SCNNode] = [:]
     private var entityMaterials: [String: SCNMaterial] = [:]
@@ -241,15 +249,26 @@ final class ClubSceneCoordinator {
         let incoming = Set(divers.map(\.diver_id))
         for id in Array(diverNodes.keys) where !incoming.contains(id) {
             diverNodes.removeValue(forKey: id)?.removeFromParentNode()
+            diverVisuals.removeValue(forKey: id)
         }
         guard let geometry = avatarGeometry else { return }
 
         for diver in divers where diver.pos.count == 3 {
+            let visualKey = DiverVisualKey(
+                displayName: diver.display_name,
+                identityKind: diver.identity_kind,
+                color: diver.color,
+                isSelf: diver.is_self
+            )
             let root: SCNNode
-            if let existing = diverNodes[diver.diver_id] {
+            if let existing = diverNodes[diver.diver_id],
+               diverVisuals[diver.diver_id] == visualKey
+            {
                 root = existing
             } else {
+                diverNodes.removeValue(forKey: diver.diver_id)?.removeFromParentNode()
                 root = SCNNode()
+                root.name = "diver-\(diver.diver_id)"
                 let body = SCNNode(geometry: geometry.copy() as? SCNGeometry)
                 body.name = "body"
                 let material = SCNMaterial()
@@ -270,6 +289,7 @@ final class ClubSceneCoordinator {
                 labelMat.lightingModel = .constant
                 text.materials = [labelMat]
                 let label = SCNNode(geometry: text)
+                label.name = "label"
                 let bounds = text.boundingBox
                 let midX = Float(bounds.max.x + bounds.min.x) * 0.5
                 let minY = Float(bounds.min.y)
@@ -285,6 +305,7 @@ final class ClubSceneCoordinator {
                 root.addChildNode(label)
                 scene.rootNode.addChildNode(root)
                 diverNodes[diver.diver_id] = root
+                diverVisuals[diver.diver_id] = visualKey
             }
 
             let p = diver.is_self

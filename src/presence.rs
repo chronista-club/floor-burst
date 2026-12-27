@@ -1,5 +1,7 @@
-//! Diver identity and wire types. Memory: mem_1Chabj6D7EXF5maDguFD2U
+//! Diver identity and wire types. Memory: mem_1Chabj6D7EXF5maDguFD2U, mem_1CiSKxy3htMnh6eZWZsawu
 use serde::{Deserialize, Serialize};
+
+use crate::auth::{VerifiedIdentity, sanitize_hex_color};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -8,9 +10,27 @@ pub enum DiverIdentity {
     CreoId { user_id: String, handle: String },
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct JoinRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_token: Option<String>,
+}
+
+impl std::fmt::Debug for JoinRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinRequest")
+            .field("owner", &self.owner)
+            .field("name", &self.name)
+            .field("display_name", &self.display_name)
+            .field("join_token", &self.join_token.as_ref().map(|_| "…"))
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -42,37 +62,71 @@ pub(crate) struct PresenceRegistry {
 }
 
 impl PresenceRegistry {
+    #[cfg(test)]
     pub fn join(&mut self, display_name: Option<String>) -> anyhow::Result<(u64, u64)> {
+        self.join_verified(display_name, None)
+    }
+
+    pub fn join_verified(
+        &mut self,
+        requested_display_name: Option<String>,
+        verified: Option<&VerifiedIdentity>,
+    ) -> anyhow::Result<(u64, u64)> {
         let mut bytes = [0; 8];
         getrandom::fill(&mut bytes)
             .map_err(|e| anyhow::anyhow!("session entropy unavailable: {e}"))?;
         let token = u64::from_le_bytes(bytes).max(1);
         self.next_id += 1;
         let id = self.next_id;
-        let display_name = display_name
-            .map(|s| {
+
+        let sanitize_name = |raw: Option<String>| {
+            raw.map(|s| {
                 s.chars()
                     .filter(|c| !c.is_control())
                     .take(32)
                     .collect::<String>()
             })
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("guest-{id:04}"));
+            .unwrap_or_else(|| format!("guest-{id:04}"))
+        };
+
+        let identity = match verified {
+            Some(v) if v.handle.is_some() => DiverIdentity::CreoId {
+                user_id: v.sub.clone(),
+                handle: v.handle.clone().unwrap_or_default(),
+            },
+            Some(v) => {
+                let persona_name = v.persona.as_ref().and_then(|p| p.display_name.clone());
+                DiverIdentity::Guest {
+                    display_name: sanitize_name(persona_name.or(requested_display_name)),
+                }
+            }
+            None => DiverIdentity::Guest {
+                display_name: sanitize_name(requested_display_name),
+            },
+        };
+
         let palette = ["#36d6ff", "#ff73c6", "#a4ff83", "#ffcc66"];
+        let color = verified
+            .and_then(|v| v.persona.as_ref())
+            .and_then(|p| p.color.as_deref())
+            .and_then(sanitize_hex_color)
+            .unwrap_or_else(|| palette[(id as usize - 1) % palette.len()].into());
+
         self.divers.insert(
             id,
             ActiveDiver {
                 token,
                 snapshot: DiverSnapshot {
                     diver_id: id,
-                    identity: DiverIdentity::Guest { display_name },
+                    identity,
                     pos: [
                         ((id - 1) % 5) as f32 * 1.3 - 2.6,
                         0.,
                         2.5 + ((id - 1) / 5 % 3) as f32,
                     ],
                     yaw_deg: 0.,
-                    color: palette[(id as usize - 1) % palette.len()].into(),
+                    color,
                     seq: 0,
                 },
             },
@@ -234,7 +288,14 @@ impl ViewerPresence {
                 d.current_yaw = (d.current_yaw + delta * alpha + 180.).rem_euclid(360.) - 180.;
                 let (display_name, identity_kind) = match &d.snapshot.identity {
                     DiverIdentity::Guest { display_name } => (display_name.clone(), "guest"),
-                    DiverIdentity::CreoId { handle, .. } => (handle.clone(), "creo_id"),
+                    DiverIdentity::CreoId { handle, .. } => {
+                        let formatted = if handle.starts_with('@') {
+                            handle.clone()
+                        } else {
+                            format!("@{handle}")
+                        };
+                        (formatted, "creo_id")
+                    }
                 };
                 EvaluatedDiver {
                     diver_id: d.snapshot.diver_id,

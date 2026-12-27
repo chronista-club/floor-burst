@@ -98,11 +98,11 @@ WAV は PCM16/24/32 または IEEE float32、mono/stereo に対応します。PC
 
 `.club` が未設定なら `--club` の KDL（既定 underground-floor）が使われます。
 mute も音声キューを消費し、ホスト時刻 - latency の再生ヘッドで空間を評価します。
-Server が継続している間は、Viewer の再入場・Feeder の次の演奏が可能です。演者は一度に一人を想定しています。
+Server が継続している間は、Viewer の再入場・複数 Performer（例: `Ladyland` の音声投入と `DarkNight` の照明・空間演出の同時接続）が可能です。
 
 ### 名前・移動・視点
 
-`--name` を省くと `guest-0001` のような名前が割り当てられます。表示名は32文字までで、制御文字は除去します。現在の入室は Guest。Creo ID の認証は将来の拡張です。
+未認証のローカル公開時（または `join_token` に `handle` が無い場合）に `--name` を省くと `guest-0001` のような名前が割り当てられます。表示名は32文字までで、制御文字は除去します。Chronista Hub 発行の EdDSA `join_token`（`--jwks` / `--token`）で入室した場合は Creo ID の `@handle` と `persona.color`（`#RRGGBB`）が 3D アバターに反映されます。
 
 各 Viewer のウィンドウをクリックして操作します。
 
@@ -153,7 +153,7 @@ App Sandbox 準拠の macOS / visionOS Universal App（Bundle ID: `tech.anycreat
 
 - **Dive into Built-in Club（内蔵クラブデモ）**: 起動直後から背面に 3D Club がプレビュー表示され、ロビーで会場プリセット（`Auto-Swap Set` / `Underground` / `Starlight Arena`）を選んでワンクリックで起動できます（デモ中も上部 HUD から即時切替可）。外部の `field` サーバ無しで 24-bit/48kHz 同期オーディオ・3 体の正四面体 Diver・カメラ／移動操作（macOS は WASD / 矢印 / `C`、visionOS は D-Pad ＋ `Spatial Club` の `RealityView` 立体空間）を確認できます。
 - **接続先プリセット＆履歴・3言語ライブ切り替え**: ロビーからローカル既定（`127.0.0.1:7880`）や接続履歴チップをワンクリック選択でき、右上の地球アイコン（または macOS メニューバー `Language`）から **English（既定）/ 日本語 / Deutsch** を再起動なしで切り替えられます。
-- **URL スキーム (`floorburst://`)**: `open "floorburst://demo"` で内蔵デモ、`open "floorburst://dive?host=127.0.0.1:7880&name=mako"` で指定 `field` サーバへ直接ダイブできます。
+- **URL スキーム (`floorburst://`) と `@owner~slug` / `join_token`**: `open "floorburst://demo"` で内蔵デモ、`open "floorburst://dive?field=@chronista~party20270707&host=127.0.0.1:7880&token=<JWT>"` で Chronista Hub 認可付きの会場へワンタップ直結できます（CLI も `server --field ~hq --jwks hub-jwks.json`、`feed / view --field ~hq --token <JWT>` に対応。詳細は `docs/spec/07-field-sigil-and-join-token.md`）。
 
 ## Status log
 
@@ -162,3 +162,4 @@ App Sandbox 準拠の macOS / visionOS Universal App（Bundle ID: `tech.anycreat
 - 2026-12-01: 名前付き複数 Diver、WASD/矢印、C 切替、Presence の同期範囲を追記。
 - 2026-12-02: `server` / `feed --wav` の Free-Time `TimeUs` 既定動作と `.energy` / `.pulse` / `.cue` 共鳴を追記。
 - 2026-12-06: macOS / visionOS Universal App (`FloorBurst.app`, `tech.anycreative.floorburst`) のビルド・検証・Built-in Club Demo・`floorburst://` スキーム手順を追記。
+- 2026-12-27: `Front Door` ブランドアイコン、`~<name>` / `@<owner>~<name>` 会場表記、EdDSA `join_token` / JWKS ロール認可手順を追記。

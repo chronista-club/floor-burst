@@ -8,10 +8,10 @@
 //! Memory: `mem_1ChYqo1fz7JKpBGeEDTpRk`, `mem_1ChYqoEqzifLSKCqyQU1UG`
 
 use std::collections::{BTreeMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock as SyncRwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
@@ -29,6 +29,7 @@ use unison::network::{
 use unison::sync::{FEED_PATIENCE, FeedAcceptor};
 
 use crate::audio::{AudioChunk, DEFAULT_SAMPLE_RATE};
+use crate::auth::{AuthError, AuthPolicy, FieldKey, Role, VerifiedIdentity};
 use crate::club::{CLUB_BLUEPRINT_SLOT, ClubBlueprint, EvaluatedSceneFrame, evaluate_scene};
 #[cfg(target_os = "macos")]
 use crate::macos_audio::MacCoreAudioOutput;
@@ -52,6 +53,8 @@ pub const AUDIO_INGEST_CHANNEL: &str = "burst.audio.ingest";
 pub const STATE_FEED_CHANNEL: &str = "burst.state.feed";
 pub const AUDIO_FEED_CHANNEL: &str = "burst.audio.feed";
 
+pub const METHOD_LIST: &str = "List";
+pub const METHOD_AUTHORIZE: &str = "Authorize";
 pub const METHOD_JOIN: &str = "Join";
 pub const METHOD_FEED_STATE: &str = "FeedState";
 pub const METHOD_SET_TIMELINE: &str = "SetTimeline";
@@ -64,8 +67,42 @@ pub const RECENT_AUDIO_CHUNKS: usize = 64;
 const RECENT_AUDIO_WINDOW_US: i128 = (RECENT_AUDIO_CHUNKS as i128) * 10_000;
 const RECENT_STATE_PER_SLOT: usize = 128;
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListReply {
+    pub fields: Vec<FieldKey>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct AuthorizeRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_token: Option<String>,
+}
+
+impl std::fmt::Debug for AuthorizeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorizeRequest")
+            .field("owner", &self.owner)
+            .field("name", &self.name)
+            .field("join_token", &self.join_token.as_ref().map(|_| "…"))
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AuthorizeReply {
+    pub ok: bool,
+    pub field: String,
+    pub role: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct JoinReply {
+    #[serde(default)]
+    pub field: String,
     pub self_diver_id: u64,
     pub presence_token: u64,
     pub divers: Vec<DiverSnapshot>,
@@ -102,6 +139,9 @@ struct AudioCache {
 }
 
 struct BurstHub {
+    field_key: FieldKey,
+    auth: AuthPolicy,
+    last_auth_warn: Mutex<Option<Instant>>,
     presence: Mutex<PresenceRegistry>,
     presence_tx: watch::Sender<PresenceRoster>,
     state: RwLock<HubState>,
@@ -111,10 +151,18 @@ struct BurstHub {
 }
 
 impl BurstHub {
+    #[cfg(test)]
     fn new(timeline: Timeline) -> Self {
+        Self::with_auth(timeline, FieldKey::local_default(), AuthPolicy::OpenLocal)
+    }
+
+    fn with_auth(timeline: Timeline, field_key: FieldKey, auth: AuthPolicy) -> Self {
         let (state_tx, _) = broadcast::channel(512);
         let (audio_tx, _) = broadcast::channel(1024);
         Self {
+            field_key,
+            auth,
+            last_auth_warn: Mutex::new(None),
             presence: Mutex::new(PresenceRegistry::default()),
             presence_tx: watch::channel(PresenceRoster::default()).0,
             state: RwLock::new(HubState {
@@ -129,6 +177,35 @@ impl BurstHub {
         }
     }
 
+    fn matches_target(&self, owner: Option<&str>, name: Option<&str>) -> bool {
+        match (owner, name) {
+            (None, None) => true,
+            (owner_opt, Some(name)) => {
+                owner_opt.unwrap_or("") == self.field_key.owner && name == self.field_key.name
+            }
+            (Some(_), None) => false,
+        }
+    }
+
+    fn admit(
+        &self,
+        join_token: Option<&str>,
+    ) -> std::result::Result<Option<VerifiedIdentity>, AuthError> {
+        let res = self.auth.admit(&self.field_key, join_token);
+        if let Err(err) = &res {
+            let mut guard = self
+                .last_auth_warn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if guard.is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(1)) {
+                *guard = Some(now);
+                tracing::warn!(field = %self.field_key, reason = %err, "rejected unauthorized field request");
+            }
+        }
+        res
+    }
+
     async fn snapshot(&self) -> (JoinReply, VecDeque<(u64, Bytes)>, Option<u64>) {
         let guard = self.state.read().await;
         let cache = self.audio_cache.lock().expect("audio cache lock");
@@ -136,6 +213,7 @@ impl BurstHub {
         let watermark = cache.next_delivery.checked_sub(1);
         (
             JoinReply {
+                field: self.field_key.canonical(),
                 self_diver_id: 0,
                 presence_token: 0,
                 divers: vec![],
@@ -254,7 +332,39 @@ pub struct BurstServer {
 
 impl BurstServer {
     pub async fn start(listen: &str, initial_timeline: Timeline) -> Result<Self> {
-        let hub = Arc::new(BurstHub::new(initial_timeline));
+        Self::start_with_auth(
+            listen,
+            initial_timeline,
+            FieldKey::local_default(),
+            AuthPolicy::OpenLocal,
+        )
+        .await
+    }
+
+    pub async fn start_with_auth(
+        listen: &str,
+        initial_timeline: Timeline,
+        field_key: FieldKey,
+        auth: AuthPolicy,
+    ) -> Result<Self> {
+        field_key
+            .check()
+            .map_err(|e| anyhow!("invalid field key: {e}"))?;
+        if !auth.requires_token() {
+            let mut addrs = listen
+                .to_socket_addrs()
+                .with_context(|| format!("invalid listen address: {listen}"))?;
+            let first = addrs
+                .next()
+                .ok_or_else(|| anyhow!("listen address resolved to empty set: {listen}"))?;
+            if !first.ip().is_loopback() {
+                bail!(
+                    "non-loopback --listen ({listen}) requires --jwks join_token verification (D45)"
+                );
+            }
+        }
+
+        let hub = Arc::new(BurstHub::with_auth(initial_timeline, field_key, auth));
         let server =
             ProtocolServer::with_identity(PROTOCOL_NAME, env!("CARGO_PKG_VERSION"), NAMESPACE);
         server.enable_discovery(FLOOR_BURST_KDL).await?;
@@ -269,9 +379,9 @@ impl BurstServer {
 
         let hub_audio = hub.clone();
         server
-            .register_channel(AUDIO_INGEST_CHANNEL, move |_ctx, stream| {
+            .register_channel(AUDIO_INGEST_CHANNEL, move |ctx, stream| {
                 let hub = hub_audio.clone();
-                async move { serve_audio_ingest(hub, stream).await }
+                async move { serve_audio_ingest(hub, ctx, stream).await }
             })
             .await;
 
@@ -316,6 +426,10 @@ impl BurstServer {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.handle.local_addr()
+    }
+
+    pub fn field_key(&self) -> &FieldKey {
+        &self.hub.field_key
     }
 
     pub async fn shutdown(self) {
@@ -384,6 +498,68 @@ async fn serve_control(
         };
 
         match message.method.as_str() {
+            METHOD_LIST => {
+                let reply = ListReply {
+                    fields: vec![hub.field_key.clone()],
+                };
+                channel
+                    .send_response(message.id, &message.method, &reply)
+                    .await?;
+            }
+            METHOD_AUTHORIZE => {
+                let req: AuthorizeRequest = message
+                    .payload_as_value()
+                    .and_then(|v| serde_json::from_value(v).map_err(Into::into))?;
+                if !hub.matches_target(req.owner.as_deref(), req.name.as_deref()) {
+                    channel
+                        .send_error(
+                            message.id,
+                            &message.method,
+                            &serde_json::json!({"error": "no_such_field"}),
+                        )
+                        .await?;
+                    continue;
+                }
+                let verified = match hub.admit(req.join_token.as_deref()) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        channel
+                            .send_error(
+                                message.id,
+                                &message.method,
+                                &serde_json::json!({"error": "unauthorized"}),
+                            )
+                            .await?;
+                        continue;
+                    }
+                };
+                let role = verified
+                    .as_ref()
+                    .map(|v| v.role.clone())
+                    .unwrap_or(Role::Performer);
+                if !role.is_performer() {
+                    channel
+                        .send_error(
+                            message.id,
+                            &message.method,
+                            &serde_json::json!({"error": "forbidden"}),
+                        )
+                        .await?;
+                    continue;
+                }
+                ctx.set_principal(Arc::new(role)).await;
+                channel
+                    .send_response(
+                        message.id,
+                        &message.method,
+                        &AuthorizeReply {
+                            ok: true,
+                            field: hub.field_key.canonical(),
+                            role: "performer".into(),
+                        },
+                    )
+                    .await?;
+            }
             METHOD_JOIN => {
                 if session.is_some() {
                     channel
@@ -398,11 +574,40 @@ async fn serve_control(
                 let req: JoinRequest = message
                     .payload_as_value()
                     .and_then(|v| serde_json::from_value(v).map_err(Into::into))?;
+                if !hub.matches_target(req.owner.as_deref(), req.name.as_deref()) {
+                    channel
+                        .send_error(
+                            message.id,
+                            &message.method,
+                            &serde_json::json!({"error":"no_such_field"}),
+                        )
+                        .await?;
+                    continue;
+                }
+                let verified = match hub.admit(req.join_token.as_deref()) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        channel
+                            .send_error(
+                                message.id,
+                                &message.method,
+                                &serde_json::json!({"error":"unauthorized"}),
+                            )
+                            .await?;
+                        continue;
+                    }
+                };
+                let role = verified
+                    .as_ref()
+                    .map(|v| v.role.clone())
+                    .unwrap_or(Role::Performer);
+                ctx.set_principal(Arc::new(role)).await;
+
                 let mut presence_rx = hub.presence_tx.subscribe();
                 let (id, token, roster) = {
                     let mut registry = hub.presence.lock().expect("presence lock");
                     let (id, token) = registry
-                        .join(req.display_name)
+                        .join_verified(req.display_name, verified.as_ref())
                         .map_err(|e| NetworkError::Protocol(e.to_string()))?;
                     let roster = registry.roster();
                     hub.presence_tx.send_replace(roster.clone());
@@ -478,6 +683,35 @@ async fn serve_control(
                     .await?;
             }
             METHOD_SET_TIMELINE => {
+                if hub.auth.requires_token() {
+                    let role = ctx
+                        .principal()
+                        .await
+                        .and_then(|p| p.downcast_ref::<Role>().cloned());
+                    match role {
+                        None => {
+                            channel
+                                .send_error(
+                                    message.id,
+                                    &message.method,
+                                    &serde_json::json!({"error": "unauthorized"}),
+                                )
+                                .await?;
+                            continue;
+                        }
+                        Some(r) if !r.is_performer() => {
+                            channel
+                                .send_error(
+                                    message.id,
+                                    &message.method,
+                                    &serde_json::json!({"error": "forbidden"}),
+                                )
+                                .await?;
+                            continue;
+                        }
+                        Some(_) => {}
+                    }
+                }
                 let timeline: Timeline = message
                     .payload_as_value()
                     .and_then(|v| serde_json::from_value(v).map_err(Into::into))?;
@@ -508,6 +742,35 @@ async fn serve_control(
                     channel.send_error(message.id, &message.method, &serde_json::json!({"error": "reserved slot: use SetTimeline for .timeline; .presence is server-owned"})).await?;
                     continue;
                 }
+                if hub.auth.requires_token() {
+                    let role = ctx
+                        .principal()
+                        .await
+                        .and_then(|p| p.downcast_ref::<Role>().cloned());
+                    match role {
+                        None => {
+                            channel
+                                .send_error(
+                                    message.id,
+                                    &message.method,
+                                    &serde_json::json!({"error": "unauthorized"}),
+                                )
+                                .await?;
+                            continue;
+                        }
+                        Some(r) if !r.can_set_slot(&req.slot) => {
+                            channel
+                                .send_error(
+                                    message.id,
+                                    &message.method,
+                                    &serde_json::json!({"error": "forbidden"}),
+                                )
+                                .await?;
+                            continue;
+                        }
+                        Some(_) => {}
+                    }
+                }
                 let entry = hub.apply_state(req).await;
                 channel
                     .send_response(message.id, &message.method, &FeedStateReply { entry })
@@ -528,11 +791,25 @@ async fn serve_control(
 
 async fn serve_audio_ingest(
     hub: Arc<BurstHub>,
+    ctx: Arc<ConnectionContext>,
     stream: UnisonStream,
 ) -> std::result::Result<(), NetworkError> {
+    let mut authorized = !hub.auth.requires_token();
     loop {
         match stream.recv_typed_frame().await {
             Ok(TypedFrame::Raw(bytes)) => {
+                if !authorized {
+                    let is_performer = ctx
+                        .principal()
+                        .await
+                        .and_then(|p| p.downcast_ref::<Role>().cloned())
+                        .is_some_and(|r| r.is_performer());
+                    if !is_performer {
+                        let _ = stream.close_stream().await;
+                        break Err(NetworkError::Protocol("forbidden".into()));
+                    }
+                    authorized = true;
+                }
                 hub.broadcast_audio(Bytes::from(bytes));
                 // Send 1-byte raw ack so Feeder knows the chunk is ingested
                 stream.send_raw_frame(&[1]).await?;
@@ -556,12 +833,31 @@ pub struct BurstFeeder {
 
 impl BurstFeeder {
     pub async fn connect(addr: SocketAddr) -> Result<Self> {
+        Self::connect_with_auth(addr, None, None).await
+    }
+
+    pub async fn connect_with_auth(
+        addr: SocketAddr,
+        field: Option<&FieldKey>,
+        join_token: Option<&str>,
+    ) -> Result<Self> {
         let client = ProtocolClient::insecure_localhost()?;
         client
             .connect(&addr.to_string())
             .await
             .context("Feeder failed to connect to BurstServer")?;
         let control = client.open_channel(CONTROL_CHANNEL).await?;
+        if field.is_some() || join_token.is_some() {
+            let req = AuthorizeRequest {
+                owner: field.map(|f| f.owner.clone()),
+                name: field.map(|f| f.name.clone()),
+                join_token: join_token.map(ToOwned::to_owned),
+            };
+            let _reply: AuthorizeReply = control
+                .request(METHOD_AUTHORIZE, &req)
+                .await
+                .context("Feeder performer authorization refused")?;
+        }
         let audio_ingest = client.open_channel(AUDIO_INGEST_CHANNEL).await?;
         Ok(Self {
             client,
@@ -608,6 +904,7 @@ impl BurstFeeder {
 /// Reliable State Stream と Reliable Audio Stream を受け取り、
 /// CoreAudio の出力時刻（`mHostTime + outputLatency`）で 24/48 Audio と空間状態を同期させる。
 pub struct BurstViewer {
+    field: String,
     presence: Arc<Mutex<ViewerPresence>>,
     datagram: Arc<DatagramChannel<JsonCodec>>,
     self_diver_id: u64,
@@ -636,6 +933,16 @@ impl BurstViewer {
         latency_offset_us: i64,
         display_name: Option<String>,
     ) -> Result<Self> {
+        Self::join_with_auth(addr, latency_offset_us, display_name, None, None).await
+    }
+
+    pub async fn join_with_auth(
+        addr: SocketAddr,
+        latency_offset_us: i64,
+        display_name: Option<String>,
+        field: Option<&FieldKey>,
+        join_token: Option<String>,
+    ) -> Result<Self> {
         let client = ProtocolClient::insecure_localhost()?;
         let state_acceptor = FeedAcceptor::register(&client, STATE_FEED_CHANNEL).await;
         let audio_acceptor = FeedAcceptor::register(&client, AUDIO_FEED_CHANNEL).await;
@@ -651,7 +958,15 @@ impl BurstViewer {
                 .await?,
         );
         let reply: JoinReply = control
-            .request(METHOD_JOIN, &JoinRequest { display_name })
+            .request(
+                METHOD_JOIN,
+                &JoinRequest {
+                    owner: field.map(|f| f.owner.clone()),
+                    name: field.map(|f| f.name.clone()),
+                    display_name,
+                    join_token,
+                },
+            )
             .await?;
         let presence = Arc::new(Mutex::new(ViewerPresence::new(
             reply.self_diver_id,
@@ -766,6 +1081,7 @@ impl BurstViewer {
             }
         });
         Ok(Self {
+            field: reply.field,
             presence,
             datagram,
             self_diver_id: reply.self_diver_id,
@@ -787,6 +1103,10 @@ impl BurstViewer {
 
     pub fn self_diver_id(&self) -> u64 {
         self.self_diver_id
+    }
+
+    pub fn field_canonical(&self) -> &str {
+        &self.field
     }
 
     pub async fn send_pose(&self, pos: [f32; 3], yaw_deg: f32) -> Result<()> {
@@ -891,6 +1211,9 @@ impl BurstViewer {
             .and_then(|kdl_src| ClubBlueprint::parse_kdl(kdl_src).ok());
         let club_ref = dynamic_club.as_ref().unwrap_or(fallback_club);
         let mut frame = evaluate_scene(club_ref, &self.timeline(), playhead, &slots);
+        if !self.field.is_empty() {
+            frame.field = Some(self.field.clone());
+        }
         frame.divers = self.presence.lock().expect("presence lock").evaluate();
         frame
     }

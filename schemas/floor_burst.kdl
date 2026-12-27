@@ -15,9 +15,30 @@ protocol "floor-burst" version="0.1.0" {
     namespace "club.chronista.floor_burst"
 
     channel "burst.control" from="client" lifetime="persistent" {
+        request "List" description="List hosted fields (~<name> / @<owner>~<name>) on this endpoint without altering membership." {
+            returns "ListReply" {
+                field "fields" type="json" required=#true
+            }
+        }
+
+        request "Authorize" description="Authorize a Performer connection via Hub-signed EdDSA join_token before streaming state/audio." {
+            field "owner" type="string" required=#false
+            field "name" type="string" required=#false
+            field "join_token" type="string" required=#false
+            returns "AuthorizeReply" {
+                field "ok" type="bool"
+                field "field" type="string"
+                field "role" type="string"
+            }
+        }
+
         request "Join" description="Enter the field as a Viewer. Opens burst.state.feed and burst.audio.feed reliable streams and returns Timeline, state snapshot, private presence session and current Diver roster." {
-            field "display_name" type="string"
+            field "owner" type="string" required=#false
+            field "name" type="string" required=#false
+            field "display_name" type="string" required=#false
+            field "join_token" type="string" required=#false
             returns "JoinReply" {
+                field "field" type="string"
                 field "self_diver_id" type="int"
                 field "presence_token" type="int"
                 field "presence_rev" type="int"

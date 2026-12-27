@@ -43,6 +43,8 @@ public enum L10nKey: CaseIterable, Sendable {
     case liveServerHeader
     case serverPlaceholder
     case guestNamePlaceholder
+    case fieldAddressPlaceholder
+    case joinTokenPlaceholder
     case destinationLocalField
     case recentServersLabel
     case fallbackKdlDefault
@@ -60,6 +62,8 @@ public enum L10nKey: CaseIterable, Sendable {
     case diveMenuButton
     case languageMenuLabel
     case emptyServerError
+    case roomHashFieldError
+    case invalidFieldAddressError
     case demoStartError
     case kdlReadErrorPrefix
 }
@@ -191,6 +195,20 @@ public final class LocalizationStore: ObservableObject {
         case (.de, .guestNamePlaceholder):
             return "Gastname (optional)"
 
+        case (.en, .fieldAddressPlaceholder):
+            return "Field (~hq or @owner~slug, optional)"
+        case (.ja, .fieldAddressPlaceholder):
+            return "会場アドレス (~hq / @owner~slug、任意)"
+        case (.de, .fieldAddressPlaceholder):
+            return "Field (~hq oder @owner~slug, optional)"
+
+        case (.en, .joinTokenPlaceholder):
+            return "Hub join_token (optional)"
+        case (.ja, .joinTokenPlaceholder):
+            return "入場トークン join_token（任意）"
+        case (.de, .joinTokenPlaceholder):
+            return "Hub join_token (optional)"
+
         case (.en, .destinationLocalField):
             return "Local Mac Field (127.0.0.1:7880)"
         case (.ja, .destinationLocalField):
@@ -311,6 +329,20 @@ public final class LocalizationStore: ObservableObject {
             return "接続先サーバーアドレスを入力してください（例: 127.0.0.1:7880）。"
         case (.de, .emptyServerError):
             return "Bitte gib eine Serveradresse ein (z. B. 127.0.0.1:7880)."
+
+        case (.en, .roomHashFieldError):
+            return "'#' is for Rooms (@handle#room). Use '~name' or '@owner~name' for a Field."
+        case (.ja, .roomHashFieldError):
+            return "`#` は Room の記号です。会場（Field）は `~name` または `@owner~name` の形で指定してください。"
+        case (.de, .roomHashFieldError):
+            return "‚#‘ ist für Rooms (@handle#room). Verwende ‚~name‘ oder ‚@owner~name‘ für ein Field."
+
+        case (.en, .invalidFieldAddressError):
+            return "Invalid Field address. Use '~name' or '@owner~name'."
+        case (.ja, .invalidFieldAddressError):
+            return "会場アドレスの形式が正しくありません（`~name` または `@owner~name`）。"
+        case (.de, .invalidFieldAddressError):
+            return "Ungültige Field-Adresse. Verwende ‚~name‘ oder ‚@owner~name‘."
 
         case (.en, .demoStartError):
             return "Could not start Built-in Club Demo."

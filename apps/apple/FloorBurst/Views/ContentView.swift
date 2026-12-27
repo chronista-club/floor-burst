@@ -122,6 +122,15 @@ struct ContentView: View {
                 .fill(engine.mode == .builtInDemo ? Color.cyan : Color.green)
                 .frame(width: 9, height: 9)
 
+            if let field = frame?.field, !field.isEmpty {
+                Text(field)
+                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.orange.opacity(0.16), in: Capsule())
+            }
+
             Text(clubTitle)
                 .font(.system(size: 13, weight: .bold, design: .monospaced))
                 .lineLimit(1)
@@ -461,6 +470,17 @@ struct ContentView: View {
                         .textFieldStyle(.roundedBorder)
                         .autocorrectionDisabled()
                         .frame(maxWidth: 190)
+                }
+
+                HStack(spacing: 10) {
+                    TextField(l10n.t(.fieldAddressPlaceholder), text: $engine.targetField)
+                        .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled()
+
+                    SecureField(l10n.t(.joinTokenPlaceholder), text: $engine.joinToken)
+                        .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled()
+                        .frame(maxWidth: 210)
                 }
 
                 HStack(spacing: 10) {

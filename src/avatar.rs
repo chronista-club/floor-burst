@@ -201,7 +201,7 @@ mod tests {
         for normal in &mesh.normals {
             assert!((normal.iter().map(|v| v * v).sum::<f64>() - 1.).abs() < 1e-10);
         }
-        for triangle in mesh.indices.chunks_exact(3) {
+        for triangle in mesh.indices.as_chunks::<3>().0 {
             for &index in triangle {
                 assert!((index as usize) < mesh.vertices.len());
             }

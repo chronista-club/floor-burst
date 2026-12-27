@@ -131,6 +131,8 @@ pub struct EvaluatedEntity {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EvaluatedSceneFrame {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
     #[serde(default)]
     pub divers: Vec<crate::presence::EvaluatedDiver>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -494,6 +496,7 @@ pub fn evaluate_scene(
     }
 
     EvaluatedSceneFrame {
+        field: None,
         divers: vec![],
         follow_self: None,
         club_name: blueprint.name.clone(),

@@ -546,6 +546,8 @@ name = "floor-burst"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
+ "base64 0.23.1",
  "bytes",
  "clap",
  "club-kdl",
