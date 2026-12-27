@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#262015" />
+      <stop offset="100%" stop-color="#100b05" />
+    </linearGradient>
+    <radialGradient id="halo" cx="50%" cy="34%" r="72%">
+      <stop offset="0%" stop-color="#f98f3a" stop-opacity="0.42" />
+      <stop offset="55%" stop-color="#f98f3a" stop-opacity="0.16" />
+      <stop offset="100%" stop-color="#f98f3a" stop-opacity="0" />
+    </radialGradient>
+    <filter id="depth" x="-25%" y="-25%" width="150%" height="160%" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#000000" flood-opacity="0.34" />
+    </filter>
+  </defs>
+  <rect width="1024" height="1024" rx="229" fill="url(#bg)" />
+  <rect width="1024" height="1024" rx="229" fill="url(#halo)" />
+  <svg width="832" height="832" viewBox="0 0 256 256" x="96" y="96" filter="url(#depth)">
+    <g id="floorburst-mark" color="#fffbf5">
+      <path d="M56 212 V112 A72 72 0 0 1 200 112 V212 Z" fill="#509a8f" />
+      <path d="M84 212 V124 A44 44 0 0 1 172 124 V212 Z" fill="#66ac69" />
+      <path d="M104 212 L116 144 A12 12 0 0 1 140 144 L152 212 Z" fill="#f98f3a" />
+      <path d="M40 212 H216 M56 212 V112 A72 72 0 0 1 200 112 V212" fill="none" stroke="currentColor" stroke-width="14" stroke-linecap="round" stroke-linejoin="round" />
+      <circle cx="128" cy="84" r="20" fill="#e2c675" stroke="currentColor" stroke-width="10" />
+    </g>
+  </svg>
+</svg>

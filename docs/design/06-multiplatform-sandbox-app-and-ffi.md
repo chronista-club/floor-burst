@@ -45,6 +45,7 @@ visionOS では子プロセス生成（`Process`）が禁止されており、ma
 
 ## Packaging & TestFlight Pipeline (`apps/apple/project.yml`, `scripts/build-apple-app.sh`)
 
+- **ブランドアイコン生成（`assets/brand/source.svg`, `apps/apple/scripts/make-appicons.swift`）**: `Front Door`（二重アーチ＋光の道＋ステージ灯、`mem_1CiQSXQi8tPTfHL98FTKZH`）の正本 SVG と同一座標系から、macOS `AppIcon.appiconset`（824/1024 HIG スクワークル）と visionOS 3 層 `AppIcon.solidimagestack`（不透明 RGB `Back` / 二重アーチ `Middle` / 光の道＋太輪郭＋灯り `Front`）を決定論的に生成する。
 - **XcodeGen 正本**: `apps/apple/project.yml` から `FloorBurst.xcodeproj`（git 管理外）を生成する（App Store Connect 1 枠同居 Universal App として両プラットフォーム同一 Bundle ID）。
   - `FloorBurst`（macOS, `PRODUCT_BUNDLE_IDENTIFIER = tech.anycreative.floorburst`, `FloorBurst.entitlements`）
   - `FloorBurstVision`（visionOS, `PRODUCT_NAME = FloorBurst`, `PRODUCT_BUNDLE_IDENTIFIER = tech.anycreative.floorburst`）
