@@ -12,17 +12,52 @@ final class FloorBurstAppTests: XCTestCase {
         return defaults
     }
 
-    func testDeepLinkParsesDemoAndLiveUrls() {
+    @MainActor
+    func testDeepLinkParsesDemoLiveFieldSigilAndRejectsRoomHash() {
         XCTAssertEqual(
             DiveDeepLink.parse(url: URL(string: "floorburst://demo")!),
             .demo
         )
         XCTAssertEqual(
             DiveDeepLink.parse(url: URL(string: "floorburst://dive?host=192.168.1.20:7880&name=mako")!),
-            .live(host: "192.168.1.20:7880", displayName: "mako")
+            .live(host: "192.168.1.20:7880", field: nil, joinToken: nil, displayName: "mako")
         )
+        // Fullwidth tilde normalization + Hub Slice F3 field + token deep link
+        var comps = URLComponents(string: "floorburst://dive")!
+        comps.queryItems = [
+            URLQueryItem(name: "field", value: "@chronista〜party20270707"),
+            URLQueryItem(name: "host", value: "203.0.113.10:7880"),
+            URLQueryItem(name: "token", value: "eyJhbGciOiJFZERTQSJ9.payload.sig")
+        ]
+        XCTAssertEqual(
+            DiveDeepLink.parse(url: comps.url!),
+            .live(
+                host: "203.0.113.10:7880",
+                field: "@chronista~party20270707",
+                joinToken: "eyJhbGciOiJFZERTQSJ9.payload.sig",
+                displayName: nil
+            )
+        )
+        // Field-only deep link (`floorburst://dive?field=@chronista~party20270707`)
+        XCTAssertEqual(
+            DiveDeepLink.parse(url: URL(string: "floorburst://dive?field=@chronista~party20270707")!),
+            .live(host: nil, field: "@chronista~party20270707", joinToken: nil, displayName: nil)
+        )
+        // `#` is reserved for Rooms and must be rejected
+        if case .success = FieldAddress.normalize("#hq") {
+            XCTFail("Expected #hq Room sigil to be rejected")
+        }
+        var badComps = URLComponents(string: "floorburst://dive")!
+        badComps.queryItems = [URLQueryItem(name: "field", value: "@chronista#events")]
+        XCTAssertNil(DiveDeepLink.parse(url: badComps.url!))
         XCTAssertNil(DiveDeepLink.parse(url: URL(string: "https://chronista.club")!))
         XCTAssertNil(DiveDeepLink.parse(url: URL(string: "floorburst://dive")!))
+
+        let engine = FloorBurstEngine(defaults: makeIsolatedDefaults("room-hash"))
+        engine.targetField = "@chronista#events"
+        engine.connectLive()
+        XCTAssertEqual(engine.mode, .idle)
+        XCTAssertNotNil(engine.errorMessage)
     }
 
     func testDiverControlsPreserveManualCameraAndMoveWithinFloorBounds() {

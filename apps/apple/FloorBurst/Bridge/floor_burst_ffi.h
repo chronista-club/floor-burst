@@ -13,6 +13,7 @@ typedef struct FbSession FbSession;
 
 char *fb_avatar_mesh_json(void);
 char *fb_preview_club_frame_json(const char *resources_dir_utf8, uint32_t preset_mode);
+char *fb_normalize_field_key(const char *raw_utf8, char **error_out);
 void fb_string_free(char *ptr);
 
 FbSession *fb_session_start_demo(const char *resources_dir_utf8, bool follow_self);
@@ -20,6 +21,17 @@ void fb_session_set_demo_club_preset(FbSession *session, uint32_t preset_mode);
 
 FbSession *fb_session_connect_live(
     const char *server_addr_utf8,
+    const char *display_name_utf8,
+    const char *resources_dir_utf8,
+    const char *custom_club_path_utf8,
+    uint64_t latency_ms,
+    char **error_out
+);
+
+FbSession *fb_session_connect_live_auth(
+    const char *server_addr_utf8,
+    const char *field_utf8,
+    const char *join_token_utf8,
     const char *display_name_utf8,
     const char *resources_dir_utf8,
     const char *custom_club_path_utf8,

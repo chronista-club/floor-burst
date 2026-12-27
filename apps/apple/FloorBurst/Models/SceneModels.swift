@@ -57,6 +57,7 @@ public struct CueSignal: Decodable, Sendable, Equatable {
 }
 
 public struct EvaluatedSceneFrame: Decodable, Sendable, Equatable {
+    public let field: String?
     public let club_name: String
     public let owner: String
     public let ambient: AmbientSpec
@@ -123,9 +124,33 @@ public enum DemoClubPreset: UInt32, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum FieldAddressError: Error, Equatable, Sendable {
+    case invalid(String)
+}
+
+public enum FieldAddress {
+    /// Validates and canonicalizes `~<name>` / `@<owner>~<name>` via the Rust `FieldKey` SSOT
+    /// (normalizing fullwidth `〜` / `～` to ASCII `~` and rejecting `#` with Room guidance).
+    public static func normalize(_ raw: String) -> Result<String, FieldAddressError> {
+        var errOut: UnsafeMutablePointer<CChar>?
+        let canonicalPtr = raw.withCString { cRaw in
+            fb_normalize_field_key(cRaw, &errOut)
+        }
+        if let canonicalPtr {
+            defer { fb_string_free(canonicalPtr) }
+            return .success(String(cString: canonicalPtr))
+        }
+        if let errOut {
+            defer { fb_string_free(errOut) }
+            return .failure(.invalid(String(cString: errOut)))
+        }
+        return .failure(.invalid("Invalid field address"))
+    }
+}
+
 public enum DiveDeepLink: Equatable, Sendable {
     case demo
-    case live(host: String, displayName: String?)
+    case live(host: String?, field: String?, joinToken: String?, displayName: String?)
 
     public static func parse(url: URL) -> DiveDeepLink? {
         guard url.scheme?.lowercased() == "floorburst" else { return nil }
@@ -139,12 +164,36 @@ public enum DiveDeepLink: Equatable, Sendable {
         let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
         let rawHost = items.first(where: { $0.name == "host" || $0.name == "addr" || $0.name == "server" })?.value?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let host = rawHost, !host.isEmpty else {
+        let host = (rawHost?.isEmpty == false) ? rawHost : nil
+
+        let rawField = items.first(where: { $0.name == "field" })?.value?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedField: String?
+        if let rawField, !rawField.isEmpty {
+            guard case .success(let canonical) = FieldAddress.normalize(rawField) else {
+                return nil
+            }
+            normalizedField = canonical
+        } else {
+            normalizedField = nil
+        }
+
+        guard host != nil || normalizedField != nil else {
             return nil
         }
+
+        let rawToken = items.first(where: { $0.name == "token" || $0.name == "join_token" })?.value?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = (rawToken?.isEmpty == false) ? rawToken : nil
+
         let name = items.first(where: { $0.name == "name" || $0.name == "user" })?.value?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return .live(host: host, displayName: (name?.isEmpty == false) ? name : nil)
+        return .live(
+            host: host,
+            field: normalizedField,
+            joinToken: token,
+            displayName: (name?.isEmpty == false) ? name : nil
+        )
     }
 }
 

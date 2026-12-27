@@ -16,6 +16,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::audio::{AudioChunk, DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE, s24_to_f32};
+use crate::auth::FieldKey;
 use crate::club::{CLUB_BLUEPRINT_SLOT, ClubBlueprint, EvaluatedSceneFrame, evaluate_scene};
 use crate::demo_synth::{DemoDiverNaming, demo_divers_at, synthesize_club_frame_s24};
 use crate::macos_audio::MachTimebase;
@@ -554,11 +555,70 @@ pub unsafe extern "C" fn fb_session_start_demo(
     .unwrap_or(std::ptr::null_mut())
 }
 
+/// Validates and normalizes a Field address (`~<name>` / `@<owner>~<name>`, fullwidth tildes -> ASCII `~`).
+/// Returns a newly allocated canonical UTF-8 string on success, or null (writing `error_out`) on failure.
+///
+/// # Safety
+/// `raw_utf8` may be null or a valid NUL-terminated UTF-8 string; `error_out` may be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_normalize_field_key(
+    raw_utf8: *const c_char,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let Some(raw) = cstr_opt(raw_utf8) else {
+            write_error(error_out, "Field address is empty");
+            return std::ptr::null_mut();
+        };
+        match FieldKey::parse(&raw) {
+            Ok(key) => to_cstring_ptr(key.canonical()),
+            Err(err) => {
+                write_error(error_out, err.to_string());
+                std::ptr::null_mut()
+            }
+        }
+    })
+    .unwrap_or_else(|_| {
+        write_error(error_out, "Unexpected internal error validating field key");
+        std::ptr::null_mut()
+    })
+}
+
 /// # Safety
 /// Pointer arguments must be null or valid NUL-terminated UTF-8 strings; `error_out` may be null or valid writable pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_session_connect_live(
     server_addr_utf8: *const c_char,
+    display_name_utf8: *const c_char,
+    resources_dir_utf8: *const c_char,
+    custom_club_path_utf8: *const c_char,
+    latency_ms: u64,
+    error_out: *mut *mut c_char,
+) -> *mut FbSession {
+    unsafe {
+        fb_session_connect_live_auth(
+            server_addr_utf8,
+            std::ptr::null(),
+            std::ptr::null(),
+            display_name_utf8,
+            resources_dir_utf8,
+            custom_club_path_utf8,
+            latency_ms,
+            error_out,
+        )
+    }
+}
+
+/// Connects to a Live Field Server with optional target `field` (`~<name>` / `@<owner>~<name>`)
+/// and Chronista Hub EdDSA `join_token`.
+///
+/// # Safety
+/// Pointer arguments must be null or valid NUL-terminated UTF-8 strings; `error_out` may be null or valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_session_connect_live_auth(
+    server_addr_utf8: *const c_char,
+    field_utf8: *const c_char,
+    join_token_utf8: *const c_char,
     display_name_utf8: *const c_char,
     resources_dir_utf8: *const c_char,
     custom_club_path_utf8: *const c_char,
@@ -578,6 +638,17 @@ pub unsafe extern "C" fn fb_session_connect_live(
             }
         };
 
+        let parsed_field = match cstr_opt(field_utf8) {
+            Some(raw_field) => match FieldKey::parse(&raw_field) {
+                Ok(key) => Some(key),
+                Err(err) => {
+                    write_error(error_out, err.to_string());
+                    return std::ptr::null_mut();
+                }
+            },
+            None => None,
+        };
+        let join_token = cstr_opt(join_token_utf8);
         let display_name = cstr_opt(display_name_utf8);
         let resources_dir = path_opt(resources_dir_utf8);
         let custom_club_path = path_opt(custom_club_path_utf8);
@@ -606,7 +677,13 @@ pub unsafe extern "C" fn fb_session_connect_live(
         let join_res = rt.block_on(async {
             tokio::time::timeout(
                 Duration::from_secs(5),
-                BurstViewer::join_as(sock_addr, latency_offset_us, display_name),
+                BurstViewer::join_with_auth(
+                    sock_addr,
+                    latency_offset_us,
+                    display_name,
+                    parsed_field.as_ref(),
+                    join_token,
+                ),
             )
             .await
         });

@@ -96,6 +96,7 @@ public final class FloorBurstEngine: ObservableObject {
     public static let defaultLocalServer = "127.0.0.1:7880"
     public static let lastServerKey = "floorburst.lastServerAddress"
     public static let lastDisplayNameKey = "floorburst.lastDisplayName"
+    public static let lastTargetFieldKey = "floorburst.lastTargetField"
     public static let recentServersKey = "floorburst.recentServers"
 
     public let localization: LocalizationStore
@@ -106,6 +107,13 @@ public final class FloorBurstEngine: ObservableObject {
             defaults.set(serverAddress, forKey: Self.lastServerKey)
         }
     }
+    @Published public var targetField: String {
+        didSet {
+            defaults.set(targetField, forKey: Self.lastTargetFieldKey)
+        }
+    }
+    /// Short-lived Chronista Hub EdDSA bearer token — kept strictly in volatile memory, never written to UserDefaults.
+    @Published public var joinToken: String = ""
     @Published public var displayName: String {
         didSet {
             defaults.set(displayName, forKey: Self.lastDisplayNameKey)
@@ -155,6 +163,7 @@ public final class FloorBurstEngine: ObservableObject {
         self.localization = localization ?? LocalizationStore(defaults: defaults)
         let savedAddr = defaults.string(forKey: Self.lastServerKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.serverAddress = (savedAddr?.isEmpty == false) ? savedAddr! : Self.defaultLocalServer
+        self.targetField = defaults.string(forKey: Self.lastTargetFieldKey) ?? ""
         self.displayName = defaults.string(forKey: Self.lastDisplayNameKey) ?? ""
         self.recentServers = (defaults.stringArray(forKey: Self.recentServersKey) ?? [])
             .filter { !$0.isEmpty && $0 != Self.defaultLocalServer }
@@ -245,6 +254,27 @@ public final class FloorBurstEngine: ObservableObject {
             errorMessage = localization.t(.emptyServerError)
             return
         }
+
+        let rawField = targetField.trimmingCharacters(in: .whitespacesAndNewlines)
+        var canonicalField: String?
+        if !rawField.isEmpty {
+            if rawField.contains("#") {
+                errorMessage = localization.t(.roomHashFieldError)
+                return
+            }
+            switch FieldAddress.normalize(rawField) {
+            case .success(let normalized):
+                canonicalField = normalized
+                if targetField != normalized {
+                    targetField = normalized
+                }
+            case .failure:
+                errorMessage = localization.t(.invalidFieldAddressError)
+                return
+            }
+        }
+        let tokenToUse = joinToken.trimmingCharacters(in: .whitespacesAndNewlines)
+
         recordRecentServer(addr)
         stopSession()
         let generation = sessionGeneration
@@ -253,6 +283,8 @@ public final class FloorBurstEngine: ObservableObject {
 
         let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let resPath = Bundle.main.resourceURL?.path
+        let fieldOpt = canonicalField
+        let tokenOpt = tokenToUse.isEmpty ? nil : tokenToUse
 
         // Copy any user-picked security-scoped KDL synchronously on @MainActor into our Sandbox tmp dir
         // so overlapping background connection tasks never race on start/stopAccessingSecurityScopedResource().
@@ -292,16 +324,22 @@ public final class FloorBurstEngine: ObservableObject {
 
                 let rawSession = addr.withCString { cAddr in
                     name.withCString { cName in
-                        Self.withOptionalCString(resPath) { cRes in
-                            Self.withOptionalCString(tempPathToClean) { cCustom in
-                                fb_session_connect_live(
-                                    cAddr,
-                                    name.isEmpty ? nil : cName,
-                                    cRes,
-                                    cCustom,
-                                    40,
-                                    &errOut
-                                )
+                        Self.withOptionalCString(fieldOpt) { cField in
+                            Self.withOptionalCString(tokenOpt) { cToken in
+                                Self.withOptionalCString(resPath) { cRes in
+                                    Self.withOptionalCString(tempPathToClean) { cCustom in
+                                        fb_session_connect_live_auth(
+                                            cAddr,
+                                            cField,
+                                            cToken,
+                                            name.isEmpty ? nil : cName,
+                                            cRes,
+                                            cCustom,
+                                            40,
+                                            &errOut
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -348,12 +386,23 @@ public final class FloorBurstEngine: ObservableObject {
         switch link {
         case .demo:
             startBuiltInDemo(followSelf: false)
-        case .live(let host, let name):
-            serverAddress = host
+        case .live(let host, let field, let token, let name):
+            if let field {
+                targetField = field
+            }
+            if let token {
+                joinToken = token
+            }
             if let name {
                 displayName = name
             }
-            connectLive()
+            if let host {
+                serverAddress = host
+                connectLive()
+            } else {
+                // Field-only deep link (`floorburst://dive?field=@owner~slug`) pre-fills target field in Lobby
+                showLobbySheet = true
+            }
         }
     }
 
