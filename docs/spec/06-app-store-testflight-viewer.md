@@ -18,7 +18,7 @@
 - ワンクリック Live Dive UI（ローカル既定・接続先履歴チップの永続化、`floorburst://dive?host=...&name=...` URL スキーム対応）＋ Apple App Review（Guideline 2.1 / 4.2）対策の起動直後 3D 空間プレビューおよびオフライン完結「Built-in Club Demo」モード（`Auto-Swap Set` / `Underground` / `Starlight Arena` プリセット即時切替）
 - 3言語ライブ切り替え基盤（`English` [初回既定 `en`] / `日本語` [`ja`] / `Deutsch` [`de`]、ロビー右上・HUD・メニューバーから再起動不要で即時反映、`UserDefaults` 保存、`CFBundleLocalizations` 宣言）
 - visionOS でのウィンドウ 3D 描画に加え、`ImmersiveSpace`（`RealityView`）による空間立体 Club モード
-- macOS / visionOS アプリアイコン（visionOS 3 層 `solidimagestack` 含む）およびビルド・バンドル検証・Archive / `.pkg` / `.ipa` 生成スクリプト
+- macOS / visionOS アプリアイコン（`Front Door` ブランド正本 `assets/brand/source.svg`、visionOS 3 層 `solidimagestack` 含む）およびビルド・バンドル検証・Archive / `.pkg` / `.ipa` 生成スクリプト
 
 **Out of Scope:**
 - Creo ID 本番 OAuth / Passkey 認証連携（現在は Guest 表示名で Dive）
