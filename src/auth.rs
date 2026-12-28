@@ -19,7 +19,13 @@ pub const AUDIENCE: &str = "club-field";
 /// 時計ずれ許容幅（秒）
 pub const LEEWAY_SECS: i64 = 30;
 /// 観客が更新できる自分専用スロット接頭辞（`presence.<sub>.<rest>`）
-const OWN_PRESENCE_PREFIX: &str = "presence.";
+pub const OWN_PRESENCE_PREFIX: &str = "presence.";
+/// スロット名の上限（UTF-8 バイト長、全ロール共通）
+pub const MAX_SLOT_NAME_BYTES: usize = 128;
+/// 観客 1 `sub` が同時に持てる `presence.<sub>.*` スロット数
+pub const MAX_AUDIENCE_SLOTS: usize = 8;
+/// 観客が 1 スロットに置ける `value` の JSON 直列化後の上限
+pub const MAX_AUDIENCE_VALUE_BYTES: usize = 1024;
 /// 全角チルダ（`〜` U+301C、`～` U+FF5E）
 const FULLWIDTH_TILDES: [char; 2] = ['\u{301C}', '\u{FF5E}'];
 
@@ -158,6 +164,9 @@ impl Role {
     }
 
     pub fn can_set_slot(&self, slot: &str) -> bool {
+        if slot.len() > MAX_SLOT_NAME_BYTES {
+            return false;
+        }
         match self {
             Role::Performer => !slot.is_empty(),
             Role::Audience { sub } => slot

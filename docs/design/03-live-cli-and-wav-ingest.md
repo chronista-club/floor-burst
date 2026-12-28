@@ -21,7 +21,7 @@ PCM16 は <<8、PCM24 は符号拡張のみ、PCM32 は >>8、float32 は既存�
 SetTimeline は正のテンポを検証し、予約 slot `.timeline` に通知する。Viewer は共有 Timeline を更新する。
 音声キャッシュは最大64チャンク。subscribe 後 snapshot を取り、キャッシュを先に送り、内部のサーバー連番で重複を除く。
 サーバー連番は Feeder の seq と独立なので、新たな演奏で seq=0 になっても後続を落とさない。
-slot ごとに直近128更新を JoinReply.history に載せ、Viewer は最新値も含め時刻順に予約する。これにより先行送信された未来 cue の早期適用を防ぐ。
+slot ごとに直近128更新を JoinReply.history に載せ、Viewer は最新値も含め時刻順に予約する。これにより先行送信された未来 cue の早期適用を防ぐ。観客の `presence.*` は履歴に載せない（design 07）。
 SetTimeline は前の音声キャッシュを消す。既存 Viewer の古いチャンクは再生時刻の進行で解放する。
 
 ## Pacing / Lifecycle

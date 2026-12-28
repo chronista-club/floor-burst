@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{RwLock, broadcast, watch};
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use unison::codec::JsonCodec;
 use unison::network::DatagramChannel;
@@ -29,7 +29,10 @@ use unison::network::{
 use unison::sync::{FEED_PATIENCE, FeedAcceptor};
 
 use crate::audio::{AudioChunk, DEFAULT_SAMPLE_RATE};
-use crate::auth::{AuthError, AuthPolicy, FieldKey, Role, VerifiedIdentity};
+use crate::auth::{
+    AuthError, AuthPolicy, FieldKey, MAX_AUDIENCE_SLOTS, MAX_AUDIENCE_VALUE_BYTES,
+    MAX_SLOT_NAME_BYTES, OWN_PRESENCE_PREFIX, Role, VerifiedIdentity,
+};
 use crate::club::{CLUB_BLUEPRINT_SLOT, ClubBlueprint, EvaluatedSceneFrame, evaluate_scene};
 #[cfg(target_os = "macos")]
 use crate::macos_audio::MacCoreAudioOutput;
@@ -130,6 +133,8 @@ struct HubState {
     next_rev: u64,
     slots: BTreeMap<String, TimedSlotValue>,
     history: BTreeMap<String, VecDeque<TimedSlotValue>>,
+    /// 入室中の観客セッション数（`sub` ごと）。0 になった `sub` の `presence.<sub>.*` は回収する。
+    audience_sessions: BTreeMap<String, usize>,
 }
 
 #[derive(Default)]
@@ -144,7 +149,8 @@ struct BurstHub {
     last_auth_warn: Mutex<Option<Instant>>,
     presence: Mutex<PresenceRegistry>,
     presence_tx: watch::Sender<PresenceRoster>,
-    state: RwLock<HubState>,
+    // await をまたいで保持しない。DiverSession::drop から同期的に回収するため std の lock を使う。
+    state: SyncRwLock<HubState>,
     state_tx: broadcast::Sender<TimedSlotUpdate>,
     audio_tx: broadcast::Sender<(u64, Bytes)>,
     audio_cache: Mutex<AudioCache>,
@@ -165,11 +171,12 @@ impl BurstHub {
             last_auth_warn: Mutex::new(None),
             presence: Mutex::new(PresenceRegistry::default()),
             presence_tx: watch::channel(PresenceRoster::default()).0,
-            state: RwLock::new(HubState {
+            state: SyncRwLock::new(HubState {
                 timeline,
                 next_rev: 1,
                 slots: BTreeMap::new(),
                 history: BTreeMap::new(),
+                audience_sessions: BTreeMap::new(),
             }),
             state_tx,
             audio_tx,
@@ -207,7 +214,7 @@ impl BurstHub {
     }
 
     async fn snapshot(&self) -> (JoinReply, VecDeque<(u64, Bytes)>, Option<u64>) {
-        let guard = self.state.read().await;
+        let guard = self.state.read().expect("state lock");
         let cache = self.audio_cache.lock().expect("audio cache lock");
         let audio = cache.recent.clone();
         let watermark = cache.next_delivery.checked_sub(1);
@@ -237,21 +244,64 @@ impl BurstHub {
     }
 
     async fn apply_state(&self, req: FeedStateRequest) -> TimedSlotValue {
-        let mut guard = self.state.write().await;
-        let rev = guard.next_rev;
-        guard.next_rev += 1;
-        let at_beats = guard.timeline.to_beats(req.at_time_us);
+        let mut guard = self.state.write().expect("state lock");
+        self.commit_state(&mut guard, req)
+    }
+
+    /// `role` の権限と観客クォータの内側でだけ状態を反映する。`Err` は wire に返すエラーコード。
+    async fn apply_state_as(
+        &self,
+        role: &Role,
+        req: FeedStateRequest,
+    ) -> std::result::Result<TimedSlotValue, &'static str> {
+        if !role.can_set_slot(&req.slot) {
+            return Err("forbidden");
+        }
+        let Role::Audience { sub } = role else {
+            return Ok(self.apply_state(req).await);
+        };
+        if serde_json::to_vec(&req.value).map_or(usize::MAX, |json| json.len())
+            > MAX_AUDIENCE_VALUE_BYTES
+        {
+            return Err("payload_too_large");
+        }
+        // 入室確認・件数確認・反映を同じ lock の中で行い、並行する更新や退場とすれ違わせない。
+        let mut guard = self.state.write().expect("state lock");
+        if !guard.audience_sessions.contains_key(sub) {
+            return Err("not_joined");
+        }
+        if !guard.slots.contains_key(&req.slot) {
+            let own = own_presence_prefix(sub);
+            let held = guard
+                .slots
+                .range(own.clone()..)
+                .take_while(|(slot, _)| slot.starts_with(&own))
+                .count();
+            if held >= MAX_AUDIENCE_SLOTS {
+                return Err("too_many_slots");
+            }
+        }
+        Ok(self.commit_state(&mut guard, req))
+    }
+
+    fn commit_state(&self, state: &mut HubState, req: FeedStateRequest) -> TimedSlotValue {
+        let rev = state.next_rev;
+        state.next_rev += 1;
+        let at_beats = state.timeline.to_beats(req.at_time_us);
         let entry = TimedSlotValue {
             rev,
             at_time_us: req.at_time_us,
             at_beats,
             value: req.value,
         };
-        guard.slots.insert(req.slot.clone(), entry.clone());
-        let history = guard.history.entry(req.slot.clone()).or_default();
-        history.push_back(entry.clone());
-        if history.len() > RECENT_STATE_PER_SLOT {
-            history.pop_front();
+        state.slots.insert(req.slot.clone(), entry.clone());
+        // 観客スロットは最新値だけを持つ。履歴に積むと JoinReply が人数 × 128 世代で膨らむ。
+        if !req.slot.starts_with(OWN_PRESENCE_PREFIX) {
+            let history = state.history.entry(req.slot.clone()).or_default();
+            history.push_back(entry.clone());
+            if history.len() > RECENT_STATE_PER_SLOT {
+                history.pop_front();
+            }
         }
 
         let _ = self.state_tx.send(TimedSlotUpdate {
@@ -261,8 +311,29 @@ impl BurstHub {
         entry
     }
 
+    fn enter_audience(&self, sub: &str) {
+        let mut guard = self.state.write().expect("state lock");
+        *guard.audience_sessions.entry(sub.to_owned()).or_default() += 1;
+    }
+
+    /// 同じ `sub` の最後のセッションが閉じたら `presence.<sub>.*` を消す。
+    fn leave_audience(&self, sub: &str) {
+        // Drop から呼ばれるので、poison されていても panic させない。
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(sessions) = guard.audience_sessions.get_mut(sub) {
+            *sessions -= 1;
+            if *sessions > 0 {
+                return;
+            }
+        }
+        guard.audience_sessions.remove(sub);
+        let own = own_presence_prefix(sub);
+        guard.slots.retain(|slot, _| !slot.starts_with(&own));
+        guard.history.retain(|slot, _| !slot.starts_with(&own));
+    }
+
     async fn set_timeline(&self, timeline: Timeline) {
-        let mut guard = self.state.write().await;
+        let mut guard = self.state.write().expect("state lock");
         let prev_origin = guard.timeline.time_origin_us;
         guard.timeline = timeline;
         {
@@ -322,6 +393,10 @@ impl BurstHub {
         // Publish under the same lock: a snapshot cannot observe an unpublished prefix.
         let _ = self.audio_tx.send((delivery, raw_chunk));
     }
+}
+
+fn own_presence_prefix(sub: &str) -> String {
+    format!("{OWN_PRESENCE_PREFIX}{sub}.")
 }
 
 /// Field Server: QUIC 上で Reliable State Lane と Reliable Audio Lane を中継・配信する。
@@ -462,9 +537,31 @@ impl BurstServer {
 struct DiverSession {
     hub: Arc<BurstHub>,
     id: u64,
+    /// 観客として入室したセッションの `sub`（演者は `None`）。
+    audience_sub: Option<String>,
+}
+impl DiverSession {
+    fn new(hub: Arc<BurstHub>, id: u64, role: &Role) -> Self {
+        let audience_sub = match role {
+            Role::Audience { sub } => Some(sub.clone()),
+            Role::Performer => None,
+        };
+        if let Some(sub) = &audience_sub {
+            hub.enter_audience(sub);
+        }
+        Self {
+            hub,
+            id,
+            audience_sub,
+        }
+    }
 }
 impl Drop for DiverSession {
     fn drop(&mut self) {
+        // 名簿から消える時点でスロットも消えているよう、回収を先に行う。
+        if let Some(sub) = &self.audience_sub {
+            self.hub.leave_audience(sub);
+        }
         let mut registry = self.hub.presence.lock().expect("presence lock");
         registry.remove(self.id);
         self.hub.presence_tx.send_replace(registry.roster());
@@ -601,7 +698,7 @@ async fn serve_control(
                     .as_ref()
                     .map(|v| v.role.clone())
                     .unwrap_or(Role::Performer);
-                ctx.set_principal(Arc::new(role)).await;
+                ctx.set_principal(Arc::new(role.clone())).await;
 
                 let mut presence_rx = hub.presence_tx.subscribe();
                 let (id, token, roster) = {
@@ -613,10 +710,7 @@ async fn serve_control(
                     hub.presence_tx.send_replace(roster.clone());
                     (id, token, roster)
                 };
-                session = Some(DiverSession {
-                    hub: hub.clone(),
-                    id,
-                });
+                session = Some(DiverSession::new(hub.clone(), id, &role));
                 // Subscribe to state & audio broadcasts BEFORE taking snapshot so no update is missed
                 let mut state_rx = hub.state_tx.subscribe();
                 let mut audio_rx = hub.audio_tx.subscribe();
@@ -742,39 +836,37 @@ async fn serve_control(
                     channel.send_error(message.id, &message.method, &serde_json::json!({"error": "reserved slot: use SetTimeline for .timeline; .presence is server-owned"})).await?;
                     continue;
                 }
-                if hub.auth.requires_token() {
+                let applied = if hub.auth.requires_token() {
                     let role = ctx
                         .principal()
                         .await
                         .and_then(|p| p.downcast_ref::<Role>().cloned());
                     match role {
-                        None => {
-                            channel
-                                .send_error(
-                                    message.id,
-                                    &message.method,
-                                    &serde_json::json!({"error": "unauthorized"}),
-                                )
-                                .await?;
-                            continue;
-                        }
-                        Some(r) if !r.can_set_slot(&req.slot) => {
-                            channel
-                                .send_error(
-                                    message.id,
-                                    &message.method,
-                                    &serde_json::json!({"error": "forbidden"}),
-                                )
-                                .await?;
-                            continue;
-                        }
-                        Some(_) => {}
+                        Some(role) => hub.apply_state_as(&role, req).await,
+                        None => Err("unauthorized"),
+                    }
+                } else if req.slot.len() > MAX_SLOT_NAME_BYTES {
+                    // OpenLocal（loopback 限定）はロール認可を行わず、名前長だけを制限する
+                    Err("forbidden")
+                } else {
+                    Ok(hub.apply_state(req).await)
+                };
+                match applied {
+                    Ok(entry) => {
+                        channel
+                            .send_response(message.id, &message.method, &FeedStateReply { entry })
+                            .await?;
+                    }
+                    Err(code) => {
+                        channel
+                            .send_error(
+                                message.id,
+                                &message.method,
+                                &serde_json::json!({ "error": code }),
+                            )
+                            .await?;
                     }
                 }
-                let entry = hub.apply_state(req).await;
-                channel
-                    .send_response(message.id, &message.method, &FeedStateReply { entry })
-                    .await?;
             }
             other => {
                 channel
