@@ -23,7 +23,14 @@
 - **REQ-AUTH-004（Creo Identity & Persona 色反映・Deep Link 連携）**:
   - `join_token` に `handle` がある場合は `DiverIdentity::CreoId`（フロア表示 `@handle`）、無い場合（公開会場の未ログイン観客）は `Guest` として入室し、`persona.color`（`#RRGGBB`）があれば正四面体アバター色に反映する。
   - `FloorBurst.app` は `floorburst://dive?field=@handle~slug[&host=<ip:port>&token=<jwt>]` Deep Link およびロビー入力欄を受け付ける（短命 `join_token` はメモリ上のみに保持しディスクへ永続化しない）。
+- **REQ-AUTH-005（観客スロットの容量と寿命）**: 観客の `presence.<sub>.<rest>` が、会場のメモリや他の人の `Join` を損なわないこと。
+  - スロット名は `OpenLocal` を含む全ロール共通で 128 bytes 以下（超過は `forbidden`）。
+  - 観客は 1 `sub` あたり 8 スロットまで（`too_many_slots`）、`value` は JSON 直列化後 1024 bytes まで（`payload_too_large`）。件数は接続数によらず `sub` 単位で数え、既存スロットの更新は上限でもできる。`<rest>` の名前は固定しない（例: `wave`）。
+  - 観客スロットは最新値だけを保持し、`JoinReply.history` には載せない。
+  - 同じ `sub` の最後の入室セッションが閉じると `presence.<sub>.*` をサーバーから消す。入室していない `sub` の更新は `not_joined` で拒否する。
+  - 演者のステージスロットには件数・`value` サイズの上限を掛けない（信頼するロール）。
 
 ## Status log
 
 - 2026-12-27: 横断 Conception（`mem_1CiPkjSqK3g1rKMcNpmMw1`）および `club-field` CF1/CF2 と揃えて作成。
+- 2026-12-29: REQ-AUTH-005（観客スロットの容量・履歴除外・退場時回収）を追加（監査 F-05、`mem_1CiUUH3V3y6MJd9i8LvJd7`）。
